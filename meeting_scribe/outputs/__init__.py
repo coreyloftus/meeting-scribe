@@ -24,7 +24,9 @@ class Note:
     warnings: list[str] = field(default_factory=list)  # capture-quality caveats
     previous_urls: dict[str, str] = field(default_factory=dict)  # last good url per target, for re-push
 
-    def full_markdown(self) -> str:
+    audio_files: list[str] = field(default_factory=list)
+
+    def full_markdown(self, include_transcript: bool = True) -> str:
         parts = [
             f"# {self.title}",
             "",
@@ -38,5 +40,6 @@ class Note:
         parts += ["", self.summary_md]
         if self.user_notes and self.user_notes.strip():
             parts += ["", "---", "", "## My Notes", "", self.user_notes.strip()]
-        parts += ["", "---", "", "## Full Transcript", "", self.transcript]
+        if include_transcript:
+            parts += ["", "---", "", "## Full Transcript", "", self.transcript]
         return "\n".join(parts)

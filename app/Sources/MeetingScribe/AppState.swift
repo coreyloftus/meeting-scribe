@@ -1,8 +1,29 @@
 // Central observable state: daemon connection, live status, meetings list.
 // Subscribes to /v1/events (SSE) and falls back to 2s polling if the stream drops.
+import AppKit
 import CoreGraphics
 import Foundation
 import SwiftUI
+
+enum SidebarFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case unsynced = "Unsynced"
+    case failed = "Failed"
+    var id: String { rawValue }
+}
+
+enum DetailTab: String, CaseIterable, Identifiable {
+    case summary = "Summary"
+    case transcript = "Transcript"
+    case notes = "My Notes"
+    var id: String { rawValue }
+}
+
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case destinations = "Destinations"
+    case health = "System Health"
+    var id: String { rawValue }
+}
 
 @MainActor
 final class AppState: ObservableObject {
@@ -20,12 +41,30 @@ final class AppState: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var stopping = false
     @Published var liveTranscript: LiveTranscript?
+    @Published var activeDetailTab: DetailTab = .summary
+    @Published var activeSettingsTab: SettingsTab = .destinations
+    @Published var sidebarFilter: SidebarFilter = .all
+    @Published var showCommandPalette = false
+    @Published var showShortcutsHelp = false
+    @Published var focusSearchNonce = 0
+    @Published var editTriggerNonce = 0
+    @Published var renameTriggerNonce = 0
+    @Published var toastMessage: String?
     /// Set by MenuBarLabel, which has access to SwiftUI's openWindow action.
     var openMainWindow: (() -> Void)?
+    /// Weak handle to the Settings window so shortcuts route cleanly to the active window.
+    weak var settingsWindow: NSWindow?
+
+    var isSettingsKeyWindow: Bool {
+        guard let settingsWindow else { return false }
+        return NSApp.keyWindow === settingsWindow
+    }
 
     private var eventTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
     private var bootstrapped = false
+    private var hasAutoSelectedInitial = false
 
     init() {
         // MenuBarExtra content views only appear when clicked, so kick the
@@ -176,6 +215,12 @@ final class AppState: ObservableObject {
         guard let c = client else { return }
         if let m = try? await c.meetings(query: searchQuery.isEmpty ? nil : searchQuery) {
             meetings = m
+            if !hasAutoSelectedInitial && selectedMeetingID == nil && !isRecording && searchQuery.isEmpty,
+               let first = m.first {
+                hasAutoSelectedInitial = true
+                selectedMeetingID = first.id
+                await refreshDetail()
+            }
         }
     }
 
@@ -309,7 +354,95 @@ final class AppState: ObservableObject {
 
     func copyTranscriptPath(_ meeting: Meeting) {
         guard let base = meeting.basePath else { return }
+        copyText(base + ".transcript.txt", label: "Transcript Path")
+    }
+
+    // MARK: Navigation & copy helpers
+
+    func visibleMeetings(for filter: SidebarFilter? = nil) -> [Meeting] {
+        switch filter ?? sidebarFilter {
+        case .all:
+            return meetings
+        case .unsynced:
+            return meetings.filter { m in
+                let cloud = (m.outputs ?? []).filter { $0.status == "ok" && $0.target != "markdown" }
+                return m.status == "done" && cloud.isEmpty
+            }
+        case .failed:
+            return meetings.filter { m in
+                m.status == "failed" || (m.outputs ?? []).contains { $0.status == "failed" }
+            }
+        }
+    }
+
+    func selectAdjacentMeeting(delta: Int) {
+        let list = visibleMeetings()
+        guard !list.isEmpty else { return }
+        guard let currentID = selectedMeetingID,
+              let idx = list.firstIndex(where: { $0.id == currentID }) else {
+            selectedMeetingID = delta >= 0 ? list.first?.id : list.last?.id
+            return
+        }
+        let next = min(max(idx + delta, 0), list.count - 1)
+        selectedMeetingID = list[next].id
+    }
+
+    func selectAdjacentDetailTab(delta: Int) {
+        let tabs = DetailTab.allCases
+        guard let idx = tabs.firstIndex(of: activeDetailTab) else { return }
+        let next = min(max(idx + delta, 0), tabs.count - 1)
+        activeDetailTab = tabs[next]
+    }
+
+    func selectAdjacentSettingsTab(delta: Int) {
+        let tabs = SettingsTab.allCases
+        guard let idx = tabs.firstIndex(of: activeSettingsTab) else { return }
+        let next = min(max(idx + delta, 0), tabs.count - 1)
+        activeSettingsTab = tabs[next]
+    }
+
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            toastMessage = nil
+        }
+    }
+
+    func copyText(_ text: String, label: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(base + ".transcript.txt", forType: .string)
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast("Copied \(label)")
+    }
+
+    func activeTabCopyPayload() -> (text: String, label: String)? {
+        guard let m = detail else { return nil }
+        switch activeDetailTab {
+        case .summary:
+            guard let s = m.summaryMd, !s.isEmpty else { return nil }
+            return (s, "Summary")
+        case .notes:
+            guard let n = m.userNotes, !n.isEmpty else { return nil }
+            return (n, "My Notes")
+        case .transcript:
+            guard let t = m.transcript, !t.isEmpty else { return nil }
+            return (t, "Transcript")
+        }
+    }
+
+    func copyActiveTab() {
+        guard let payload = activeTabCopyPayload() else { return }
+        copyText(payload.text, label: payload.label)
+    }
+
+    func copySection(matching keyword: String, label: String) {
+        guard let summary = detail?.summaryMd,
+              let body = markdownSectionBody(in: summary, matching: keyword) else {
+            showToast("No \(label) section in this meeting")
+            return
+        }
+        copyText(body, label: label)
     }
 }

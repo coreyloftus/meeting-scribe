@@ -1,108 +1,461 @@
-// Settings: integrations (enable/connect outputs) + health (doctor).
-// Config edits go through PUT /v1/config so the daemon stays the source of truth.
+// Warm Editorial Settings: keyboard-navigable Destinations and System Health panes.
+import AppKit
 import SwiftUI
 
-struct SettingsView: View {
-    var body: some View {
-        TabView {
-            IntegrationsSettings()
-                .tabItem { Label("Integrations", systemImage: "square.and.arrow.up") }
-            HealthSettings()
-                .tabItem { Label("Health", systemImage: "stethoscope") }
-        }
-        .frame(width: 520, height: 420)
+// MARK: - Window & keyboard routing helpers
+
+/// Captures the Settings NSWindow so local key events only fire while Settings is key.
+private struct SettingsWindowAccessor: NSViewRepresentable {
+    var onResolve: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { onResolve(view.window) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { onResolve(nsView.window) }
     }
 }
 
-struct IntegrationsSettings: View {
+/// Bridges keystrokes from the Settings window monitor to the active pane.
+@MainActor
+private final class SettingsKeyRouter: ObservableObject {
+    var onStep: ((_ delta: Int, _ wrap: Bool) -> Void)?
+    var onActivate: (() -> Void)?
+    var onAdjust: ((_ delta: Int) -> Void)?
+    var onRefresh: (() -> Void)?
+    var onCopy: (() -> Void)?
+    var onExitTextEdit: (() -> Void)?
+    var focusFirstOnNextPane = false
+}
+
+/// Finds the first AppKit subview matching `T` (used to open the native Picker menu via Space/Return).
+private func firstSubview<T: NSView>(ofType type: T.Type, in root: NSView?) -> T? {
+    guard let root else { return nil }
+    if let match = root as? T { return match }
+    for child in root.subviews {
+        if let found = firstSubview(ofType: type, in: child) { return found }
+    }
+    return nil
+}
+
+private extension View {
+    /// Warm Editorial focus ring for capsule buttons and links.
+    func settingsCapsuleFocus(_ focused: Bool) -> some View {
+        self.overlay(
+            Capsule()
+                .strokeBorder(Theme.vermilion, lineWidth: 2)
+                .padding(-3)
+                .opacity(focused ? 1 : 0)
+        )
+        .animation(.easeOut(duration: 0.12), value: focused)
+    }
+
+    /// Warm Editorial focus ring + soft tint for interactive settings rows.
+    func settingsRowFocus(_ focused: Bool, cornerRadius: CGFloat = 8) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
+            .background(focused ? Theme.vermilionSoft : Color.clear, in: shape)
+            .overlay(shape.strokeBorder(focused ? Theme.vermilion : Color.clear, lineWidth: 1.5))
+            .animation(.easeOut(duration: 0.12), value: focused)
+    }
+}
+
+// MARK: - Settings root
+
+struct SettingsView: View {
     @EnvironmentObject var state: AppState
+    @StateObject private var router = SettingsKeyRouter()
+    @State private var keyMonitor: Any?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Settings")
+                    .font(Theme.serifTitle(20))
+                    .foregroundStyle(Theme.ink)
+                Spacer()
+                HStack(spacing: 2) {
+                    ForEach(SettingsTab.allCases) { item in
+                        Button {
+                            router.focusFirstOnNextPane = false
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                state.activeSettingsTab = item
+                            }
+                        } label: {
+                            Text(item.rawValue)
+                                .font(.system(size: 12, weight: state.activeSettingsTab == item ? .semibold : .medium))
+                                .foregroundStyle(state.activeSettingsTab == item ? Theme.ink : Theme.inkSecondary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(state.activeSettingsTab == item ? Theme.elevated : Color.clear))
+                                .shadow(color: state.activeSettingsTab == item ? .black.opacity(0.08) : .clear, radius: 2, y: 1)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(Theme.elevatedMuted, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+            }
+            .padding(.horizontal, 22)
+            .frame(height: 54)
+            .background(Theme.canvas)
+
+            Divider().overlay(Theme.hairline)
+
+            Group {
+                switch state.activeSettingsTab {
+                case .destinations:
+                    IntegrationsSettings(router: router)
+                case .health:
+                    HealthSettings(router: router)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Divider().overlay(Theme.hairline)
+
+            keyboardHintsBar
+        }
+        .background(Theme.canvas)
+        .background(
+            SettingsWindowAccessor { window in
+                if let window, state.settingsWindow !== window {
+                    state.settingsWindow = window
+                }
+            }
+        )
+        .frame(width: 560, height: 572)
+        .onAppear { installKeyMonitor() }
+        .onDisappear { removeKeyMonitor() }
+    }
+
+    private var keyboardHintsBar: some View {
+        HStack(spacing: 14) {
+            hintItem(["Tab", "↑↓"], "Navigate")
+            hintItem(["Space"], "Toggle / Select")
+            hintItem(["⌥←", "⌥→"], "Pane")
+            Spacer()
+            hintItem(["Esc"], "Close")
+        }
+        .padding(.horizontal, 20)
+        .frame(height: 32)
+        .background(Theme.sidebar)
+    }
+
+    private func hintItem(_ keys: [String], _ label: String) -> some View {
+        HStack(spacing: 4) {
+            ForEach(keys, id: \.self) { k in
+                KbdCap(text: k)
+            }
+            Text(label)
+                .font(.system(size: 10.5))
+                .foregroundStyle(Theme.inkTertiary)
+        }
+    }
+
+    private func switchTabByKeyboard(_ target: SettingsTab) {
+        guard state.activeSettingsTab != target else { return }
+        router.focusFirstOnNextPane = true
+        withAnimation(.easeOut(duration: 0.14)) {
+            state.activeSettingsTab = target
+        }
+    }
+
+    private func stepTabByKeyboard(delta: Int) {
+        let tabs = SettingsTab.allCases
+        guard let idx = tabs.firstIndex(of: state.activeSettingsTab) else { return }
+        let next = min(max(idx + delta, 0), tabs.count - 1)
+        switchTabByKeyboard(tabs[next])
+    }
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard let win = NSApp.keyWindow, let settingsWin = state.settingsWindow,
+                  win === settingsWin else { return event }
+
+            let isEditingText = win.firstResponder is NSText
+            let nonShiftMods = event.modifierFlags.intersection([.command, .option, .control])
+
+            // Tab / Shift-Tab traverses every control, including into and out of text fields.
+            if event.keyCode == 48, nonShiftMods.isEmpty {
+                let reverse = event.modifierFlags.contains(.shift)
+                router.onStep?(reverse ? -1 : 1, true)
+                return nil
+            }
+
+            // Esc leaves text editing first; otherwise closes Settings.
+            if event.keyCode == 53, nonShiftMods.isEmpty {
+                if isEditingText {
+                    win.makeFirstResponder(nil)
+                    router.onExitTextEdit?()
+                } else {
+                    win.performClose(nil)
+                }
+                return nil
+            }
+
+            // Let text fields handle all remaining keys while typing.
+            if isEditingText { return event }
+
+            // ⌥← / ⌥→ switches Settings panes.
+            if nonShiftMods == .option {
+                switch event.keyCode {
+                case 123: // Left arrow
+                    stepTabByKeyboard(delta: -1)
+                    return nil
+                case 124: // Right arrow
+                    stepTabByKeyboard(delta: 1)
+                    return nil
+                default:
+                    return event
+                }
+            }
+
+            // ⌘1 / ⌘2 switches Settings panes directly.
+            if nonShiftMods == .command {
+                switch event.charactersIgnoringModifiers {
+                case "1":
+                    switchTabByKeyboard(.destinations)
+                    return nil
+                case "2":
+                    switchTabByKeyboard(.health)
+                    return nil
+                default:
+                    return event
+                }
+            }
+
+            guard nonShiftMods.isEmpty else { return event }
+
+            switch event.keyCode {
+            case 125: // Down arrow
+                router.onStep?(1, false)
+                return nil
+            case 126: // Up arrow
+                router.onStep?(-1, false)
+                return nil
+            case 49, 36, 76: // Space, Return, Enter
+                router.onActivate?()
+                return nil
+            case 124: // Right arrow
+                router.onAdjust?(1)
+                return nil
+            case 123: // Left arrow
+                router.onAdjust?(-1)
+                return nil
+            default:
+                break
+            }
+
+            switch event.charactersIgnoringModifiers {
+            case "j":
+                router.onStep?(1, false)
+                return nil
+            case "k":
+                router.onStep?(-1, false)
+                return nil
+            case "1":
+                switchTabByKeyboard(.destinations)
+                return nil
+            case "2":
+                switchTabByKeyboard(.health)
+                return nil
+            case "r":
+                router.onRefresh?()
+                return nil
+            case "c":
+                router.onCopy?()
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+}
+
+// MARK: - Destinations
+
+private enum DestinationFocusItem: Hashable {
+    case autoSave(String)
+    case notionPrimaryAction
+    case notionDatabase
+    case notionRefreshDatabases
+    case notionShareDatabase
+    case notionAdvancedToggle
+    case notionToken
+    case notionDB
+    case notionSaveManual
+    case googlePrimaryAction
+    case googleSetupFolder
+    case driveSummary
+    case driveTranscript
+    case driveRecording
+    case googleAdvancedToggle
+    case gdriveFolder
+    case gdocsFolder
+    case googleSaveFolders
+    case googleClientID
+    case googleClientSecret
+    case googleUseSharedClient
+}
+
+private enum DestinationTextField: Hashable {
+    case notionToken
+    case notionDB
+    case gdriveFolder
+    case gdocsFolder
+    case googleClientID
+    case googleClientSecret
+
+    var focusItem: DestinationFocusItem {
+        switch self {
+        case .notionToken: return .notionToken
+        case .notionDB: return .notionDB
+        case .gdriveFolder: return .gdriveFolder
+        case .gdocsFolder: return .gdocsFolder
+        case .googleClientID: return .googleClientID
+        case .googleClientSecret: return .googleClientSecret
+        }
+    }
+}
+
+private struct IntegrationsSettings: View {
+    @EnvironmentObject var state: AppState
+    @ObservedObject var router: SettingsKeyRouter
     @State private var notionToken = ""
     @State private var notionDB = ""
     @State private var googleClientID = ""
     @State private var googleClientSecret = ""
     @State private var gdriveFolder = ""
     @State private var gdocsFolder = ""
+    @State private var driveSummary = true
+    @State private var driveTranscript = true
+    @State private var driveRecording = false
+    @State private var creatingFolder = false
     @State private var connecting = false
     @State private var notionConnecting = false
     @State private var notionDatabases: [NotionDatabase] = []
     @State private var loadingDatabases = false
-    @State private var message: String?
+    @State private var showNotionAdvanced = false
+    @State private var showGoogleAdvanced = false
+    @State private var toast: (text: String, isError: Bool)?
+    @State private var toastTask: Task<Void, Never>?
+    @State private var focusedItem: DestinationFocusItem?
+    @FocusState private var textFieldFocus: DestinationTextField?
 
-    var body: some View {
-        Form {
-            Section("Auto-run on stop") {
-                ForEach(state.integrations?.outputs ?? []) { integ in
-                    Toggle(isOn: binding(for: integ)) {
-                        HStack {
-                            Text(integ.label)
-                            if !integ.configured {
-                                Text("not configured")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                    }
+    private var visibleItems: [DestinationFocusItem] {
+        var items: [DestinationFocusItem] = []
+
+        for integ in state.integrations?.outputs ?? [] {
+            items.append(.autoSave(integ.key))
+        }
+
+        let notion = state.integrations?.notion
+        let notionConnected = notion?.connected == true
+        if notion?.oauthAvailable == true {
+            items.append(.notionPrimaryAction)
+            if notionConnected && !notionConnecting {
+                items.append(.notionDatabase)
+                items.append(.notionRefreshDatabases)
+                if !loadingDatabases && notionDatabases.isEmpty {
+                    items.append(.notionShareDatabase)
                 }
             }
-
-            Section("Notion") {
-                if state.integrations?.notion.oauthAvailable == true {
-                    notionOAuth
-                    DisclosureGroup("Advanced: use an internal integration token") {
-                        notionManual
-                    }
-                } else {
-                    notionManual
-                }
+            items.append(.notionAdvancedToggle)
+            if showNotionAdvanced {
+                items.append(contentsOf: [.notionToken, .notionDB, .notionSaveManual])
             }
+        } else {
+            items.append(contentsOf: [.notionToken, .notionDB, .notionSaveManual])
+        }
 
-            Section("Google (Docs & Drive)") {
-                if state.integrations?.google.connected == true {
-                    Label("Connected", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                } else {
-                    if state.integrations?.google.clientConfigured == false {
-                        Text("This installation has no Google client. Add a desktop client under Advanced, or install a release with a shared client.")
-                            .font(.caption)
-                    }
-                    DisclosureGroup("Advanced: use your own Google OAuth client") {
-                        TextField("OAuth client ID (Desktop app)", text: $googleClientID)
-                        SecureField("OAuth client secret", text: $googleClientSecret)
-                        Button("Use shared Google client") {
-                            googleClientID = ""
-                            googleClientSecret = ""
-                            save(["google": ["client_id": NSNull(), "client_secret": NSNull()]])
-                        }
-                        Text("Environment overrides must be removed separately.").font(.caption)
-                    }
-                    Button(connecting ? "Waiting for browser consent…" : "Connect Google") {
-                        connectGoogle()
-                    }
-                    .disabled(connecting)
-                }
-                TextField("Drive folder ID (optional)", text: $gdriveFolder)
-                TextField("Docs folder ID (optional)", text: $gdocsFolder)
-                Button("Save Google Folders") {
-                    save(["outputs": ["gdrive": ["folder_id": gdriveFolder],
-                                      "gdocs": ["folder_id": gdocsFolder]]])
-                }
-            }
-
-            if let message {
-                Text(message).font(.callout).foregroundStyle(.secondary)
+        let googleConnected = state.integrations?.google.connected == true
+        if !googleConnected || !gdriveFolder.isEmpty {
+            items.append(.googlePrimaryAction)
+        }
+        if googleConnected {
+            items.append(.googleSetupFolder)
+        }
+        items.append(contentsOf: [.driveSummary, .driveTranscript, .driveRecording, .googleAdvancedToggle])
+        if showGoogleAdvanced {
+            items.append(contentsOf: [.gdriveFolder, .gdocsFolder, .googleSaveFolders])
+            if !googleConnected {
+                items.append(contentsOf: [.googleClientID, .googleClientSecret, .googleUseSharedClient])
             }
         }
-        .formStyle(.grouped)
+        return items
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottom) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        autoSaveCard
+                        notionCard
+                        googleCard
+                    }
+                    .padding(22)
+                    .padding(.bottom, toast == nil ? 0 : 44)
+                }
+
+                if let toast {
+                    toastBanner(toast.text, isError: toast.isError)
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .onChange(of: focusedItem) { _, target in
+                syncTextFieldFocus(for: target)
+                if let target {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                }
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: toast?.text)
+        .onAppear {
+            bindRouter()
+            if router.focusFirstOnNextPane {
+                router.focusFirstOnNextPane = false
+                focusedItem = visibleItems.first
+            }
+        }
+        .onChange(of: textFieldFocus) { _, field in
+            if let field {
+                focusedItem = field.focusItem
+            }
+        }
+        .onChange(of: visibleItems) { _, items in
+            if let current = focusedItem, !items.contains(current) {
+                focusedItem = items.first
+            }
+        }
         .task {
             await state.refreshIntegrations()
             await loadSavedFields()
         }
         .onChange(of: state.integrationsChanges) {
-            // The daemon publishes integrations_changed when browser consent finishes or fails.
             guard connecting, let google = state.integrations?.google, google.connecting != true else { return }
             connecting = false
-            message = google.connected ? "Google connected."
-                                       : "Google connect failed: \(google.error ?? "unknown error")"
+            if google.connected {
+                showToast("Google account connected.")
+            } else {
+                showToast("Google connect failed: \(google.error ?? "unknown error")", isError: true)
+            }
         }
         .task(id: "\(state.integrations?.notion.connected == true)-\(state.integrationsChanges)") {
             if state.integrations?.notion.connected == true {
@@ -114,65 +467,731 @@ struct IntegrationsSettings: View {
         }
     }
 
-    // MARK: Notion
+    // MARK: Keyboard routing
 
-    @ViewBuilder private var notionOAuth: some View {
-        if let notion = state.integrations?.notion, notion.connected {
-            HStack {
-                Label("Connected to \(notion.workspaceName.isEmpty ? "Notion" : notion.workspaceName)",
-                      systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                Spacer()
-                Button("Disconnect") { disconnectNotion() }
+    private func bindRouter() {
+        router.onStep = { delta, wrap in stepFocus(delta: delta, wrap: wrap) }
+        router.onActivate = { activateFocused() }
+        router.onAdjust = { delta in adjustFocused(delta: delta) }
+        router.onRefresh = {
+            Task {
+                await state.refreshIntegrations()
+                if state.integrations?.notion.connected == true {
+                    await loadNotionDatabases()
+                }
+                showToast("Refreshed destinations.")
             }
-            HStack {
-                Picker("Database", selection: notionDatabaseBinding) {
-                    Text("Choose a database…").tag("")
-                    ForEach(notionDatabases) { db in
-                        Text(db.title).tag(db.id)
+        }
+        router.onCopy = nil
+        router.onExitTextEdit = { textFieldFocus = nil }
+    }
+
+    private func stepFocus(delta: Int, wrap: Bool) {
+        let items = visibleItems
+        guard !items.isEmpty else { return }
+        guard let current = focusedItem, let idx = items.firstIndex(of: current) else {
+            focusedItem = delta >= 0 ? items.first : items.last
+            return
+        }
+        let next: Int
+        if wrap {
+            next = (idx + delta + items.count) % items.count
+        } else {
+            next = min(max(idx + delta, 0), items.count - 1)
+        }
+        focusedItem = items[next]
+    }
+
+    private func textField(for item: DestinationFocusItem?) -> DestinationTextField? {
+        switch item {
+        case .notionToken: return .notionToken
+        case .notionDB: return .notionDB
+        case .gdriveFolder: return .gdriveFolder
+        case .gdocsFolder: return .gdocsFolder
+        case .googleClientID: return .googleClientID
+        case .googleClientSecret: return .googleClientSecret
+        default: return nil
+        }
+    }
+
+    private func syncTextFieldFocus(for item: DestinationFocusItem?) {
+        let desired = textField(for: item)
+        if textFieldFocus != desired {
+            textFieldFocus = desired
+        }
+        if desired == nil, let win = state.settingsWindow, win.firstResponder is NSText {
+            win.makeFirstResponder(nil)
+        }
+    }
+
+    private func activateFocused() {
+        guard let item = focusedItem ?? visibleItems.first else { return }
+        focusedItem = item
+
+        switch item {
+        case .autoSave(let key):
+            guard let integ = state.integrations?.outputs.first(where: { $0.key == key }) else { return }
+            let b = binding(for: integ)
+            b.wrappedValue.toggle()
+
+        case .notionPrimaryAction:
+            let connected = state.integrations?.notion.connected == true
+            if connected {
+                disconnectNotion()
+            } else if notionConnecting {
+                notionConnecting = false
+            } else {
+                connectNotion()
+            }
+
+        case .notionDatabase:
+            if let popup = firstSubview(ofType: NSPopUpButton.self, in: state.settingsWindow?.contentView) {
+                popup.performClick(nil)
+            } else {
+                cycleNotionDatabase(delta: 1)
+            }
+
+        case .notionRefreshDatabases:
+            guard !loadingDatabases else { return }
+            Task { await loadNotionDatabases() }
+
+        case .notionShareDatabase:
+            connectNotion()
+
+        case .notionAdvancedToggle:
+            withAnimation(.easeOut(duration: 0.16)) { showNotionAdvanced.toggle() }
+
+        case .notionToken, .notionDB, .gdriveFolder, .gdocsFolder, .googleClientID, .googleClientSecret:
+            textFieldFocus = textField(for: item)
+
+        case .notionSaveManual:
+            saveNotionManual()
+
+        case .googlePrimaryAction:
+            let connected = state.integrations?.google.connected == true
+            if !connected {
+                guard !connecting else { return }
+                connectGoogle()
+            } else if !gdriveFolder.isEmpty,
+                      let url = URL(string: "https://drive.google.com/drive/folders/\(gdriveFolder)") {
+                NSWorkspace.shared.open(url)
+            }
+
+        case .googleSetupFolder:
+            guard !creatingFolder else { return }
+            setupDriveFolder()
+
+        case .driveSummary:
+            let b = driveChoice("summary", value: $driveSummary)
+            b.wrappedValue.toggle()
+
+        case .driveTranscript:
+            let b = driveChoice("transcript", value: $driveTranscript)
+            b.wrappedValue.toggle()
+
+        case .driveRecording:
+            let b = driveChoice("recording", value: $driveRecording)
+            b.wrappedValue.toggle()
+
+        case .googleAdvancedToggle:
+            withAnimation(.easeOut(duration: 0.16)) { showGoogleAdvanced.toggle() }
+
+        case .googleSaveFolders:
+            saveFolderIDs()
+
+        case .googleUseSharedClient:
+            resetGoogleClient()
+        }
+    }
+
+    private func adjustFocused(delta: Int) {
+        guard let item = focusedItem else { return }
+        switch item {
+        case .autoSave(let key):
+            guard let integ = state.integrations?.outputs.first(where: { $0.key == key }) else { return }
+            let b = binding(for: integ)
+            let desired = delta > 0
+            if b.wrappedValue != desired { b.wrappedValue = desired }
+
+        case .driveSummary:
+            let b = driveChoice("summary", value: $driveSummary)
+            let desired = delta > 0
+            if b.wrappedValue != desired { b.wrappedValue = desired }
+
+        case .driveTranscript:
+            let b = driveChoice("transcript", value: $driveTranscript)
+            let desired = delta > 0
+            if b.wrappedValue != desired { b.wrappedValue = desired }
+
+        case .driveRecording:
+            let b = driveChoice("recording", value: $driveRecording)
+            let desired = delta > 0
+            if b.wrappedValue != desired { b.wrappedValue = desired }
+
+        case .notionAdvancedToggle:
+            withAnimation(.easeOut(duration: 0.16)) { showNotionAdvanced = delta > 0 }
+
+        case .googleAdvancedToggle:
+            withAnimation(.easeOut(duration: 0.16)) { showGoogleAdvanced = delta > 0 }
+
+        case .notionDatabase:
+            cycleNotionDatabase(delta: delta)
+
+        default:
+            break
+        }
+    }
+
+    private func cycleNotionDatabase(delta: Int) {
+        guard !notionDatabases.isEmpty else { return }
+        let currentID = selectedNotionDatabase?.id
+        let nextIdx: Int
+        if let currentID, let idx = notionDatabases.firstIndex(where: { $0.id == currentID }) {
+            nextIdx = (idx + delta + notionDatabases.count) % notionDatabases.count
+        } else {
+            nextIdx = delta >= 0 ? 0 : notionDatabases.count - 1
+        }
+        notionDatabaseBinding.wrappedValue = notionDatabases[nextIdx].id
+    }
+
+    // MARK: Auto-save card
+
+    private var autoSaveCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Auto-save after meetings")
+                    .font(Theme.serifHeading(15.5))
+                    .foregroundStyle(Theme.ink)
+                Text("Finished summaries are sent automatically to enabled destinations.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.inkSecondary)
+            }
+
+            VStack(spacing: 2) {
+                let outputs = state.integrations?.outputs ?? []
+                ForEach(Array(outputs.enumerated()), id: \.element.id) { idx, integ in
+                    let item = DestinationFocusItem.autoSave(integ.key)
+                    if idx > 0 { Divider().overlay(Theme.hairline) }
+                    HStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            serviceIcon(for: integ.key)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(integ.label)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(Theme.ink)
+                                Text(integ.configured ? "Ready" : "Connect below to enable")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(integ.configured ? Theme.sage : Theme.inkTertiary)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { focusedItem = item }
+
+                        Toggle("", isOn: binding(for: integ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
+                    .settingsRowFocus(focusedItem == item)
+                    .padding(.horizontal, -8)
+                    .id(item)
+                }
+            }
+        }
+        .padding(16)
+        .editorialCard()
+    }
+
+    // MARK: Notion card
+
+    private var notionCard: some View {
+        let notion = state.integrations?.notion
+        let connected = notion?.connected == true
+        let rawWorkspace = notion?.workspaceName ?? ""
+        let workspace = rawWorkspace.isEmpty ? "Notion" : rawWorkspace
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                serviceIcon(for: "notion")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Notion")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                    statusBadge(connected ? "Connected · \(workspace)" : "Not connected", ok: connected)
+                }
+                Spacer()
+                if notion?.oauthAvailable == true {
+                    Group {
+                        if connected {
+                            Button("Disconnect") { disconnectNotion() }
+                                .buttonStyle(EditorialSecondaryButtonStyle())
+                        } else if notionConnecting {
+                            Button("Cancel") { notionConnecting = false }
+                                .buttonStyle(EditorialSecondaryButtonStyle())
+                        } else {
+                            Button("Connect Notion") { connectNotion() }
+                                .buttonStyle(EditorialPrimaryButtonStyle())
+                        }
+                    }
+                    .settingsCapsuleFocus(focusedItem == .notionPrimaryAction)
+                    .id(DestinationFocusItem.notionPrimaryAction)
+                }
+            }
+
+            if notion?.oauthAvailable == true {
+                if notionConnecting {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Finish signing in to Notion in your browser…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.inkSecondary)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.elevatedMuted, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else if connected {
+                    Divider().overlay(Theme.hairline)
+                    HStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("Database")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(Theme.inkSecondary)
+                            Spacer()
+                            Picker("", selection: notionDatabaseBinding) {
+                                Text("Choose a database…").tag("")
+                                ForEach(notionDatabases) { db in
+                                    Text(db.title).tag(db.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 240)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .settingsRowFocus(focusedItem == .notionDatabase)
+                        .padding(.leading, -8)
+                        .contentShape(Rectangle())
+                        .onTapGesture { focusedItem = .notionDatabase }
+                        .id(DestinationFocusItem.notionDatabase)
+
+                        Button {
+                            Task { await loadNotionDatabases() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.inkSecondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(loadingDatabases)
+                        .settingsRowFocus(focusedItem == .notionRefreshDatabases, cornerRadius: 6)
+                        .help("Refresh databases")
+                        .id(DestinationFocusItem.notionRefreshDatabases)
+                    }
+
+                    if !loadingDatabases && notionDatabases.isEmpty {
+                        HStack(spacing: 8) {
+                            Text("No databases shared yet.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.inkSecondary)
+                            Spacer()
+                            Button("Share a database") { connectNotion() }
+                                .buttonStyle(EditorialSecondaryButtonStyle())
+                                .settingsCapsuleFocus(focusedItem == .notionShareDatabase)
+                                .id(DestinationFocusItem.notionShareDatabase)
+                        }
+                        .padding(10)
+                        .background(Theme.amberSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else if let db = selectedNotionDatabase, db.dateProperty.isEmpty {
+                        Text("This database has no date column — notes will be filed without a date.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.inkTertiary)
                     }
                 }
-                Button {
-                    Task { await loadNotionDatabases() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+
+                advancedDisclosure(
+                    "Advanced: manual integration token",
+                    isExpanded: $showNotionAdvanced,
+                    focusItem: .notionAdvancedToggle
+                ) {
+                    notionManualFields
                 }
-                .buttonStyle(.borderless)
-                .disabled(loadingDatabases)
-                .help("Reload databases")
+            } else {
+                Divider().overlay(Theme.hairline)
+                notionManualFields
             }
-            if !loadingDatabases && notionDatabases.isEmpty {
-                Text("No databases shared yet. Click Connect Notion again and select a database on the Notion page.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button("Connect Notion") { connectNotion() }
-            } else if let db = selectedNotionDatabase, db.dateProperty.isEmpty {
-                Text("No date column — notes will be filed without a date.")
-                    .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .editorialCard()
+    }
+
+    @ViewBuilder
+    private var notionManualFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            editorialField("Integration token", isFocused: focusedItem == .notionToken) {
+                SecureField("Leave blank to keep saved token", text: $notionToken)
+                    .focused($textFieldFocus, equals: .notionToken)
+                    .onSubmit { saveNotionManual() }
             }
-        } else if notionConnecting {
+            .id(DestinationFocusItem.notionToken)
+
+            editorialField("Database ID", isFocused: focusedItem == .notionDB) {
+                TextField("32-character Notion database ID", text: $notionDB)
+                    .focused($textFieldFocus, equals: .notionDB)
+                    .onSubmit { saveNotionManual() }
+            }
+            .id(DestinationFocusItem.notionDB)
+
             HStack {
-                ProgressView().controlSize(.small)
-                Text("Waiting for Notion in your browser…")
                 Spacer()
-                Button("Cancel") { notionConnecting = false }
+                Button("Save Notion Settings") { saveNotionManual() }
+                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .settingsCapsuleFocus(focusedItem == .notionSaveManual)
+                    .id(DestinationFocusItem.notionSaveManual)
             }
-        } else {
-            Button("Connect Notion") { connectNotion() }
+        }
+        .padding(.top, 6)
+    }
+
+    // MARK: Google card
+
+    private var googleCard: some View {
+        let google = state.integrations?.google
+        let connected = google?.connected == true
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                serviceIcon(for: "gdrive")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Google Docs & Drive")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                    statusBadge(connected ? "Connected" : "Not connected", ok: connected)
+                }
+                Spacer()
+                if !connected {
+                    Button(connecting ? "Waiting for browser…" : "Connect Google") {
+                        connectGoogle()
+                    }
+                    .buttonStyle(EditorialPrimaryButtonStyle())
+                    .disabled(connecting)
+                    .settingsCapsuleFocus(focusedItem == .googlePrimaryAction)
+                    .id(DestinationFocusItem.googlePrimaryAction)
+                } else if !gdriveFolder.isEmpty,
+                          let url = URL(string: "https://drive.google.com/drive/folders/\(gdriveFolder)") {
+                    Link(destination: url) {
+                        HStack(spacing: 4) {
+                            Text("Open Folder")
+                            Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(Theme.elevatedMuted, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.hairlineStrong, lineWidth: 1))
+                    }
+                    .settingsCapsuleFocus(focusedItem == .googlePrimaryAction)
+                    .id(DestinationFocusItem.googlePrimaryAction)
+                }
+            }
+
+            if !connected && google?.clientConfigured == false {
+                Text("No Google OAuth client is bundled in this build. Add a desktop client under Advanced below.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.inkSecondary)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.amberSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if connected {
+                Divider().overlay(Theme.hairline)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Upload folder")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Theme.ink)
+                        Text(gdriveFolder.isEmpty
+                             ? "Uploads currently go to My Drive root."
+                             : "Using a dedicated Meeting Scribe folder.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.inkSecondary)
+                    }
+                    Spacer()
+                    Button(creatingFolder ? "Setting up…" : "Use Meeting Scribe Folder") {
+                        setupDriveFolder()
+                    }
+                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .disabled(creatingFolder)
+                    .settingsCapsuleFocus(focusedItem == .googleSetupFolder)
+                    .id(DestinationFocusItem.googleSetupFolder)
+                }
+            }
+
+            Divider().overlay(Theme.hairline)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Files to upload to Drive")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.inkSecondary)
+                    .padding(.bottom, 4)
+                driveToggleRow("Meeting summary", subtitle: "Formatted markdown notes",
+                               isOn: driveChoice("summary", value: $driveSummary),
+                               focusItem: .driveSummary)
+                driveToggleRow("Full transcript", subtitle: "Speaker-labeled conversation text",
+                               isOn: driveChoice("transcript", value: $driveTranscript),
+                               focusItem: .driveTranscript)
+                driveToggleRow("Audio recording (FLAC)", subtitle: "Separate mic and system audio tracks",
+                               isOn: driveChoice("recording", value: $driveRecording),
+                               focusItem: .driveRecording)
+            }
+
+            advancedDisclosure(
+                "Advanced: folder IDs & OAuth client",
+                isExpanded: $showGoogleAdvanced,
+                focusItem: .googleAdvancedToggle
+            ) {
+                VStack(alignment: .leading, spacing: 10) {
+                    editorialField("Drive folder ID", isFocused: focusedItem == .gdriveFolder) {
+                        TextField("Empty = My Drive root", text: $gdriveFolder)
+                            .focused($textFieldFocus, equals: .gdriveFolder)
+                            .onSubmit { saveFolderIDs() }
+                    }
+                    .id(DestinationFocusItem.gdriveFolder)
+
+                    editorialField("Docs folder ID", isFocused: focusedItem == .gdocsFolder) {
+                        TextField("Empty = My Drive root", text: $gdocsFolder)
+                            .focused($textFieldFocus, equals: .gdocsFolder)
+                            .onSubmit { saveFolderIDs() }
+                    }
+                    .id(DestinationFocusItem.gdocsFolder)
+
+                    HStack {
+                        Spacer()
+                        Button("Save Folder IDs") { saveFolderIDs() }
+                            .buttonStyle(EditorialSecondaryButtonStyle())
+                            .settingsCapsuleFocus(focusedItem == .googleSaveFolders)
+                            .id(DestinationFocusItem.googleSaveFolders)
+                    }
+
+                    if !connected {
+                        Divider().overlay(Theme.hairline)
+                        editorialField("OAuth client ID", isFocused: focusedItem == .googleClientID) {
+                            TextField("Desktop app client ID", text: $googleClientID)
+                                .focused($textFieldFocus, equals: .googleClientID)
+                        }
+                        .id(DestinationFocusItem.googleClientID)
+
+                        editorialField("OAuth client secret", isFocused: focusedItem == .googleClientSecret) {
+                            SecureField("Client secret", text: $googleClientSecret)
+                                .focused($textFieldFocus, equals: .googleClientSecret)
+                        }
+                        .id(DestinationFocusItem.googleClientSecret)
+
+                        HStack {
+                            Text("Env overrides must be cleared separately.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Theme.inkTertiary)
+                            Spacer()
+                            Button("Use Shared Client") { resetGoogleClient() }
+                                .buttonStyle(EditorialSecondaryButtonStyle())
+                                .settingsCapsuleFocus(focusedItem == .googleUseSharedClient)
+                                .id(DestinationFocusItem.googleUseSharedClient)
+                        }
+                    }
+                }
+                .padding(.top, 6)
+            }
+        }
+        .padding(16)
+        .editorialCard()
+    }
+
+    // MARK: Small UI helpers
+
+    private func driveToggleRow(
+        _ title: String,
+        subtitle: String,
+        isOn: Binding<Bool>,
+        focusItem: DestinationFocusItem
+    ) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.inkTertiary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { focusedItem = focusItem }
+
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .settingsRowFocus(focusedItem == focusItem)
+        .padding(.horizontal, -8)
+        .id(focusItem)
+    }
+
+    private func serviceIcon(for key: String) -> some View {
+        let (symbol, tint): (String, Color) = {
+            switch key {
+            case "markdown": return ("doc.text", Theme.inkSecondary)
+            case "notion": return ("book.pages", Theme.ink)
+            case "gdocs": return ("doc.richtext", Color(nsColor: .systemBlue))
+            case "gdrive": return ("externaldrive.badge.icloud", Theme.sage)
+            default: return ("square.and.arrow.up", Theme.inkSecondary)
+            }
+        }()
+        return ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Theme.elevatedMuted)
+                .frame(width: 30, height: 30)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 1)
+                )
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(tint)
         }
     }
 
-    @ViewBuilder private var notionManual: some View {
-        SecureField("Integration token", text: $notionToken)
-        TextField("Database ID", text: $notionDB)
-        Button("Save Notion Settings") {
-            // A blank token field means "keep the saved one", not "clear it".
-            var notion: [String: Any] = ["database_id": notionDB]
-            if !notionToken.isEmpty { notion["token"] = notionToken }
-            save(["outputs": ["notion": notion]])
+    private func statusBadge(_ text: String, ok: Bool) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(ok ? Theme.sage : Theme.inkTertiary)
+                .frame(width: 6, height: 6)
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(ok ? Theme.sage : Theme.inkSecondary)
         }
     }
 
-    /// Notion IDs come with or without dashes depending on where they were copied from.
+    private func editorialField<Field: View>(
+        _ label: String,
+        isFocused: Bool,
+        @ViewBuilder field: () -> Field
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isFocused ? Theme.vermilion : Theme.inkSecondary)
+            field()
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6.5)
+                .background(Theme.elevatedMuted, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(isFocused ? Theme.vermilion : Theme.hairline, lineWidth: isFocused ? 1.5 : 1)
+                )
+        }
+    }
+
+    private func advancedDisclosure<Content: View>(
+        _ title: String,
+        isExpanded: Binding<Bool>,
+        focusItem: DestinationFocusItem,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider().overlay(Theme.hairline)
+            Button {
+                focusedItem = focusItem
+                withAnimation(.easeOut(duration: 0.16)) { isExpanded.wrappedValue.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .medium))
+                    Spacer()
+                }
+                .foregroundStyle(focusedItem == focusItem ? Theme.ink : Theme.inkTertiary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .settingsRowFocus(focusedItem == focusItem, cornerRadius: 7)
+            .padding(.horizontal, -8)
+            .id(focusItem)
+
+            if isExpanded.wrappedValue {
+                content()
+            }
+        }
+    }
+
+    private func toastBanner(_ text: String, isError: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(isError ? Theme.amber : Theme.sage)
+            Text(text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.hudText)
+                .lineLimit(2)
+            Button {
+                toast = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.hudText.opacity(0.65))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Theme.hudBg, in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+        .shadow(color: .black.opacity(0.22), radius: 12, y: 5)
+    }
+
+    private func showToast(_ text: String, isError: Bool = false) {
+        toastTask?.cancel()
+        toast = (text, isError)
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(isError ? 5 : 3))
+            guard !Task.isCancelled else { return }
+            toast = nil
+        }
+    }
+
+    // MARK: Actions & bindings
+
+    private func saveNotionManual() {
+        var notion: [String: Any] = ["database_id": notionDB]
+        if !notionToken.isEmpty { notion["token"] = notionToken }
+        save(["outputs": ["notion": notion]])
+    }
+
+    private func saveFolderIDs() {
+        save(["outputs": ["gdrive": ["folder_id": gdriveFolder],
+                          "gdocs": ["folder_id": gdocsFolder]]])
+    }
+
+    private func resetGoogleClient() {
+        googleClientID = ""
+        googleClientSecret = ""
+        save(["google": ["client_id": NSNull(), "client_secret": NSNull()]])
+    }
+
     private static func sameNotionID(_ a: String, _ b: String) -> Bool {
         a.replacingOccurrences(of: "-", with: "") == b.replacingOccurrences(of: "-", with: "")
     }
@@ -191,9 +1210,9 @@ struct IntegrationsSettings: View {
                     do {
                         try await state.client?.setNotionDatabase(db)
                         await state.refreshIntegrations()
-                        message = "Notes will go to \(db.title)."
+                        showToast("Notes will go to \(db.title).")
                     } catch {
-                        message = "Save failed: \(error.localizedDescription)"
+                        showToast("Save failed: \(error.localizedDescription)", isError: true)
                     }
                 }
             })
@@ -205,7 +1224,7 @@ struct IntegrationsSettings: View {
         do {
             notionDatabases = try await state.client?.notionDatabases() ?? []
         } catch {
-            message = "Could not load Notion databases: \(error.localizedDescription)"
+            showToast("Could not load Notion databases: \(error.localizedDescription)", isError: true)
         }
     }
 
@@ -216,7 +1235,7 @@ struct IntegrationsSettings: View {
                 try await state.client?.connectNotion()
             } catch {
                 notionConnecting = false
-                message = "Notion connect failed: \(error.localizedDescription)"
+                showToast("Notion connect failed: \(error.localizedDescription)", isError: true)
             }
         }
     }
@@ -226,14 +1245,27 @@ struct IntegrationsSettings: View {
             do {
                 try await state.client?.disconnectNotion()
                 await state.refreshIntegrations()
-                message = "Notion disconnected."
+                showToast("Notion disconnected.")
             } catch {
-                message = "Disconnect failed: \(error.localizedDescription)"
+                showToast("Disconnect failed: \(error.localizedDescription)", isError: true)
             }
         }
     }
 
-    /// Prefill the plain-text fields so a save doesn't write blanks over saved values.
+    private func setupDriveFolder() {
+        creatingFolder = true
+        Task {
+            defer { creatingFolder = false }
+            do {
+                guard let client = state.client else { return }
+                gdriveFolder = try await client.createDriveFolder()
+                showToast("Meeting Scribe folder is ready.")
+            } catch {
+                showToast("Folder setup failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
     private func loadSavedFields() async {
         guard let config = try? await state.client?.getConfigRaw() else { return }
         func value(_ path: String...) -> String {
@@ -245,6 +1277,17 @@ struct IntegrationsSettings: View {
         gdriveFolder = value("outputs", "gdrive", "folder_id")
         gdocsFolder = value("outputs", "gdocs", "folder_id")
         googleClientID = value("google", "client_id")
+        let drive = (config["outputs"] as? [String: Any])?["gdrive"] as? [String: Any] ?? [:]
+        driveSummary = drive["summary"] as? Bool ?? true
+        driveTranscript = drive["transcript"] as? Bool ?? true
+        driveRecording = drive["recording"] as? Bool ?? false
+    }
+
+    private func driveChoice(_ key: String, value: Binding<Bool>) -> Binding<Bool> {
+        Binding(get: { value.wrappedValue }, set: { enabled in
+            value.wrappedValue = enabled
+            save(["outputs": ["gdrive": [key: enabled]]])
+        })
     }
 
     private func binding(for integ: IntegrationInfo) -> Binding<Bool> {
@@ -262,9 +1305,9 @@ struct IntegrationsSettings: View {
             do {
                 try await state.client?.putConfig(patch)
                 await state.refreshIntegrations()
-                message = "Saved."
+                showToast("Saved.")
             } catch {
-                message = "Save failed: \(error.localizedDescription)"
+                showToast("Save failed: \(error.localizedDescription)", isError: true)
             }
         }
     }
@@ -279,42 +1322,298 @@ struct IntegrationsSettings: View {
                                     "client_secret": googleClientSecret]])
                 }
                 try await state.client?.connectGoogle()
-                message = "Finish signing in to Google in your browser."
+                showToast("Finish signing in to Google in your browser.")
             } catch {
                 connecting = false
-                message = "Google connect failed: \(error.localizedDescription)"
+                showToast("Google connect failed: \(error.localizedDescription)", isError: true)
             }
         }
     }
 }
 
-struct HealthSettings: View {
+// MARK: - System Health
+
+private enum HealthFocusItem: Hashable {
+    case primaryAction
+    case backgroundService
+    case check(String)
+}
+
+private struct HealthSettings: View {
     @EnvironmentObject var state: AppState
+    @ObservedObject var router: SettingsKeyRouter
+    @State private var refreshing = false
+    @State private var focusedItem: HealthFocusItem?
+    @State private var toast: String?
+    @State private var toastTask: Task<Void, Never>?
+
+    private var failedCount: Int {
+        (state.daemonUp ? 0 : 1) + state.doctorChecks.filter { !$0.ok }.count
+    }
+
+    private var visibleItems: [HealthFocusItem] {
+        var items: [HealthFocusItem] = [.primaryAction, .backgroundService]
+        items.append(contentsOf: state.doctorChecks.map { .check($0.key) })
+        return items
+    }
 
     var body: some View {
-        List {
-            HStack {
-                Image(systemName: state.daemonUp ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .foregroundStyle(state.daemonUp ? .green : .red)
-                Text(state.daemonUp
-                     ? "Daemon running (v\(state.status?.daemonVersion ?? "?"))"
-                     : "Daemon not reachable")
-                Spacer()
-                if !state.daemonUp {
-                    Button("Start") { state.startDaemon() }
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottom) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        heroCard
+                        checksCard
+                    }
+                    .padding(22)
+                    .padding(.bottom, toast == nil ? 0 : 40)
+                }
+
+                if let toast {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.sage)
+                        Text(toast)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.hudText)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Theme.hudBg, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.22), radius: 12, y: 5)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            ForEach(state.doctorChecks) { c in
-                HStack(alignment: .firstTextBaseline) {
-                    Image(systemName: c.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                        .foregroundStyle(c.ok ? .green : .orange)
-                    VStack(alignment: .leading) {
-                        Text(c.key)
-                        Text(c.detail).font(.caption).foregroundStyle(.secondary)
+            .onChange(of: focusedItem) { _, target in
+                if let target {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        proxy.scrollTo(target, anchor: .center)
                     }
                 }
             }
         }
-        .task { await state.refreshDoctor() }
+        .animation(.easeOut(duration: 0.18), value: toast)
+        .onAppear {
+            bindRouter()
+            if router.focusFirstOnNextPane {
+                router.focusFirstOnNextPane = false
+                focusedItem = visibleItems.first
+            }
+        }
+        .onChange(of: visibleItems) { _, items in
+            if let current = focusedItem, !items.contains(current) {
+                focusedItem = items.first
+            }
+        }
+        .task { await runChecks() }
+    }
+
+    private func bindRouter() {
+        router.onStep = { delta, wrap in stepFocus(delta: delta, wrap: wrap) }
+        router.onActivate = { activateFocused() }
+        router.onAdjust = nil
+        router.onRefresh = { triggerPrimaryAction() }
+        router.onCopy = { copyFocusedRow() }
+        router.onExitTextEdit = nil
+    }
+
+    private func stepFocus(delta: Int, wrap: Bool) {
+        let items = visibleItems
+        guard !items.isEmpty else { return }
+        guard let current = focusedItem, let idx = items.firstIndex(of: current) else {
+            focusedItem = delta >= 0 ? items.first : items.last
+            return
+        }
+        let next = wrap
+            ? (idx + delta + items.count) % items.count
+            : min(max(idx + delta, 0), items.count - 1)
+        focusedItem = items[next]
+    }
+
+    private func triggerPrimaryAction() {
+        if !state.daemonUp {
+            state.startDaemon()
+        } else if !refreshing {
+            Task { await runChecks() }
+        }
+    }
+
+    private func activateFocused() {
+        guard let item = focusedItem ?? visibleItems.first else { return }
+        focusedItem = item
+        switch item {
+        case .primaryAction:
+            triggerPrimaryAction()
+        case .backgroundService, .check:
+            copyFocusedRow()
+        }
+    }
+
+    private func copyFocusedRow() {
+        guard let item = focusedItem else { return }
+        switch item {
+        case .primaryAction:
+            return
+        case .backgroundService:
+            let detail = backgroundServiceDetail
+            copyHealthDetail("Background Service", detail: detail)
+        case .check(let key):
+            guard let check = state.doctorChecks.first(where: { $0.key == key }) else { return }
+            copyHealthDetail(friendlyName(check.key), detail: check.detail)
+        }
+    }
+
+    private func copyHealthDetail(_ title: String, detail: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("\(title): \(detail)", forType: .string)
+        toastTask?.cancel()
+        toast = "Copied \(title)"
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            toast = nil
+        }
+    }
+
+    private var backgroundServiceDetail: String {
+        state.daemonUp
+            ? "Connected to local scribed daemon (v\(state.status?.daemonVersion ?? "?"))"
+            : "Start the background service to record and transcribe meetings."
+    }
+
+    private var heroCard: some View {
+        let allGood = failedCount == 0
+        return HStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(allGood ? Theme.sageSoft : Theme.amberSoft)
+                    .frame(width: 42, height: 42)
+                Image(systemName: allGood ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 19))
+                    .foregroundStyle(allGood ? Theme.sage : Theme.amber)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(allGood ? "All systems ready"
+                     : "\(failedCount) \(failedCount == 1 ? "item needs" : "items need") attention")
+                    .font(Theme.serifHeading(16))
+                    .foregroundStyle(Theme.ink)
+                Text(state.daemonUp
+                     ? "Background service running (v\(state.status?.daemonVersion ?? "?"))"
+                     : "Background service is not reachable")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.inkSecondary)
+            }
+
+            Spacer()
+
+            Group {
+                if !state.daemonUp {
+                    Button("Start Service") { state.startDaemon() }
+                        .buttonStyle(EditorialPrimaryButtonStyle())
+                } else {
+                    Button {
+                        Task { await runChecks() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if refreshing {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.clockwise").font(.system(size: 11))
+                            }
+                            Text("Re-check")
+                        }
+                    }
+                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .disabled(refreshing)
+                }
+            }
+            .settingsCapsuleFocus(focusedItem == .primaryAction)
+            .id(HealthFocusItem.primaryAction)
+        }
+        .padding(16)
+        .editorialCard()
+    }
+
+    private var checksCard: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            healthRow(
+                title: "Background Service",
+                detail: backgroundServiceDetail,
+                ok: state.daemonUp,
+                focusItem: .backgroundService
+            )
+            ForEach(state.doctorChecks) { c in
+                Divider().overlay(Theme.hairline)
+                healthRow(
+                    title: friendlyName(c.key),
+                    detail: c.detail,
+                    ok: c.ok,
+                    focusItem: .check(c.key)
+                )
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .editorialCard()
+    }
+
+    private func healthRow(
+        title: String,
+        detail: String,
+        ok: Bool,
+        focusItem: HealthFocusItem
+    ) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Circle()
+                .fill(ok ? Theme.sage : Theme.amber)
+                .frame(width: 8, height: 8)
+                .padding(.top, 5)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                Text(detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.inkSecondary)
+                    .textSelection(.enabled)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 9)
+        .settingsRowFocus(focusedItem == focusItem)
+        .padding(.horizontal, -8)
+        .contentShape(Rectangle())
+        .onTapGesture { focusedItem = focusItem }
+        .id(focusItem)
+    }
+
+    private func friendlyName(_ key: String) -> String {
+        switch key.lowercased() {
+        case "ffmpeg": return "Microphone Capture (ffmpeg)"
+        case "syscap": return "System Audio Helper"
+        case "screen_recording": return "Screen Recording Permission"
+        case "microphone", "mic": return "Microphone Permission"
+        case "whisper", "whisper_cli": return "Whisper Transcription"
+        case "parakeet": return "Parakeet Live Engine"
+        case "claude", "claude_cli", "anthropic", "llm": return "Summary Engine"
+        case "notion": return "Notion Integration"
+        case "google", "gdrive", "gdocs": return "Google Integration"
+        default:
+            return key.replacingOccurrences(of: "_", with: " ")
+                .replacingOccurrences(of: "-", with: " ")
+                .capitalized
+        }
+    }
+
+    private func runChecks() async {
+        refreshing = true
+        defer { refreshing = false }
+        await state.refreshStatus()
+        await state.refreshDoctor()
     }
 }

@@ -102,13 +102,13 @@ def connect_interactive(cfg: Config) -> dict:
     return {"email": email}
 
 
-def session(cfg: Config):
+def session(cfg: Config, max_refresh_attempts: int = 2):
     """AuthorizedSession for API calls; raises if not connected."""
     _, _, AuthorizedSession, _ = _imports()
     creds = load_credentials(cfg)
     if creds is None:
         raise GoogleAuthError("Google not connected. Run: scribe google connect")
-    return AuthorizedSession(creds)
+    return AuthorizedSession(creds, max_refresh_attempts=max_refresh_attempts)
 
 
 def is_connected(cfg: Config) -> bool:
@@ -149,3 +149,48 @@ def upload_file(cfg: Config, name: str, content: str, source_mime: str,
         raise GoogleAuthError(f"Drive upload failed ({r.status_code}): {r.text[:300]}")
     data = r.json()
     return data["id"], data.get("webViewLink") or f"https://drive.google.com/file/d/{data['id']}"
+
+
+def meeting_folder(cfg: Config) -> str:
+    """Reuse an accessible app folder, or create one in My Drive."""
+    s = session(cfg)
+    r = s.get('https://www.googleapis.com/drive/v3/files', params={
+        'q': "name = 'Meeting Scribe' and mimeType = 'application/vnd.google-apps.folder' and trashed = false and 'root' in parents",
+        'fields': 'files(id)', 'pageSize': 1}, timeout=30)
+    r.raise_for_status()
+    files = r.json().get('files', [])
+    if files:
+        return files[0]['id']
+    r = s.post('https://www.googleapis.com/drive/v3/files', params={'fields': 'id'},
+               json={'name': 'Meeting Scribe', 'mimeType': 'application/vnd.google-apps.folder'}, timeout=30)
+    r.raise_for_status()
+    return r.json()['id']
+
+
+def upload_recording(cfg: Config, path, name: str, folder_id: str | None) -> str:
+    """Stream a FLAC file through a Drive resumable upload session."""
+    s = session(cfg, max_refresh_attempts=0)
+    metadata = {'name': name}
+    if folder_id:
+        metadata['parents'] = [folder_id]
+    r = s.post('https://www.googleapis.com/upload/drive/v3/files',
+               params={'uploadType': 'resumable', 'fields': 'id,webViewLink'}, json=metadata,
+               headers={'X-Upload-Content-Type': 'audio/flac',
+                        'X-Upload-Content-Length': str(path.stat().st_size)}, timeout=30)
+    r.raise_for_status()
+    location = r.headers.get('Location', '')
+    from urllib.parse import urlparse
+    parsed = urlparse(location)
+    if parsed.scheme != 'https' or parsed.hostname != 'www.googleapis.com':
+        raise GoogleAuthError('Drive returned an invalid upload URL')
+    for attempt in range(2):
+        with path.open('rb') as stream:
+            r = s.put(location, data=stream, headers={'Content-Type': 'audio/flac'}, timeout=600)
+        if r.status_code != 401 or attempt:
+            break
+        _, Request, _, _ = _imports()
+        s.credentials.refresh(Request())
+        _save_token(cfg, s.credentials)
+    r.raise_for_status()
+    data = r.json()
+    return data.get('webViewLink') or f"https://drive.google.com/file/d/{data['id']}"

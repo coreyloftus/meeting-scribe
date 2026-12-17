@@ -50,7 +50,10 @@
     "gdrive": {
       "enabled": false,
       "folder_id": "",
-      "format": "md"
+      "format": "md",
+      "summary": true,
+      "transcript": true,
+      "recording": false
     }
   },
   "notion": {
