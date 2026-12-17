@@ -23,8 +23,8 @@ struct MeetingScribeApp: App {
                 .onAppear { state.bootstrap() }
                 .frame(minWidth: 780, minHeight: 480)
         }
-        .defaultSize(width: 980, height: 640)
-        .commands { RecordingCommands(state: state) }
+        .defaultSize(width: 1020, height: 660)
+        .commands { AppCommands(state: state) }
 
         Settings {
             SettingsView()
@@ -33,11 +33,77 @@ struct MeetingScribeApp: App {
     }
 }
 
-/// ⌘R starts or stops a recording whenever the app is frontmost, like the toolbar button.
-struct RecordingCommands: Commands {
+/// Native macOS menus and global modifier shortcuts modeled after Slack and Linear.
+struct AppCommands: Commands {
     @ObservedObject var state: AppState
 
     var body: some Commands {
+        CommandMenu("Navigate") {
+            Button("Quick Switcher & Commands…") {
+                state.showShortcutsHelp = false
+                state.showCommandPalette.toggle()
+            }
+            .keyboardShortcut("k", modifiers: .command)
+
+            Button("Search") {
+                state.showCommandPalette = false
+                state.focusSearchNonce += 1
+            }
+            .keyboardShortcut("f", modifiers: .command)
+
+            Divider()
+
+            Button("Previous Meeting") { state.selectAdjacentMeeting(delta: -1) }
+                .keyboardShortcut(.upArrow, modifiers: .option)
+            Button("Next Meeting") { state.selectAdjacentMeeting(delta: 1) }
+                .keyboardShortcut(.downArrow, modifiers: .option)
+
+            Divider()
+
+            Button("Summary Tab") { state.activeDetailTab = .summary }
+                .keyboardShortcut("1", modifiers: .command)
+            Button("My Notes Tab") { state.activeDetailTab = .notes }
+                .keyboardShortcut("2", modifiers: .command)
+            Button("Transcript Tab") { state.activeDetailTab = .transcript }
+                .keyboardShortcut("3", modifiers: .command)
+
+            Divider()
+
+            Button("Keyboard Shortcuts") {
+                state.showCommandPalette = false
+                state.showShortcutsHelp.toggle()
+            }
+            .keyboardShortcut("/", modifiers: .command)
+        }
+
+        CommandMenu("Meeting") {
+            Button("Copy Active View") { state.copyActiveTab() }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(state.activeTabCopyPayload() == nil)
+
+            Button("Copy Action Items") {
+                state.copySection(matching: "action item", label: "Action Items")
+            }
+            .keyboardShortcut("a", modifiers: [.command, .shift])
+            .disabled(state.detail?.summaryMd == nil)
+
+            Button("Copy Key Decisions") {
+                state.copySection(matching: "key decision", label: "Key Decisions")
+            }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+            .disabled(state.detail?.summaryMd == nil)
+
+            Divider()
+
+            Button("Edit Summary or Notes") { state.editTriggerNonce += 1 }
+                .keyboardShortcut("e", modifiers: .command)
+                .disabled(state.detail == nil)
+
+            Button("Rename Meeting…") { state.renameTriggerNonce += 1 }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(state.detail == nil)
+        }
+
         CommandMenu("Recording") {
             if state.isRecording {
                 Button("Stop Recording") { state.stopRecording() }

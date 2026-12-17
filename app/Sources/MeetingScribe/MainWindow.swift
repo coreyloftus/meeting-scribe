@@ -4,25 +4,68 @@ import SwiftUI
 
 struct MainWindow: View {
     @EnvironmentObject var state: AppState
+    @State private var keyMonitor: Any?
+    @State private var paletteIndex = 0
+    @State private var paletteRunNonce = 0
 
     var body: some View {
-        NavigationSplitView {
-            MeetingListView()
-                .navigationSplitViewColumnWidth(min: 245, ideal: 276, max: 340)
-        } detail: {
-            Group {
-                if state.isRecording && (state.selectedMeetingID == nil
-                                         || state.selectedMeetingID == state.recordingMeetingID) {
-                    LiveRecordingView()
-                } else if state.detail != nil {
-                    MeetingDetailView()
-                } else {
-                    EmptyMeetingState()
+        ZStack {
+            NavigationSplitView {
+                MeetingListView()
+                    .navigationSplitViewColumnWidth(min: 245, ideal: 276, max: 340)
+            } detail: {
+                Group {
+                    if state.isRecording && (state.selectedMeetingID == nil
+                                             || state.selectedMeetingID == state.recordingMeetingID) {
+                        LiveRecordingView()
+                    } else if state.detail != nil {
+                        MeetingDetailView()
+                    } else {
+                        EmptyMeetingState()
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.canvas)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Theme.canvas)
+
+            if state.showCommandPalette {
+                CommandPaletteOverlay(selectedIndex: $paletteIndex, runNonce: $paletteRunNonce)
+                    .transition(.opacity)
+                    .zIndex(20)
+            }
+
+            if state.showShortcutsHelp {
+                ShortcutsHelpOverlay()
+                    .transition(.opacity)
+                    .zIndex(25)
+            }
+
+            if let toast = state.toastMessage {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 7) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.sage)
+                        Text(toast)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.hudText)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Theme.hudBg, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.24), radius: 14, y: 6)
+                    .padding(.bottom, 22)
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(30)
+            }
         }
+        .animation(.easeOut(duration: 0.14), value: state.showCommandPalette)
+        .animation(.easeOut(duration: 0.14), value: state.showShortcutsHelp)
+        .animation(.easeOut(duration: 0.16), value: state.toastMessage)
         .toolbar { TopBar() }
         .alert("Error", isPresented: .init(
             get: { state.lastError != nil },
@@ -35,7 +78,88 @@ struct MainWindow: View {
         .onChange(of: state.selectedMeetingID) {
             Task { await state.refreshDetail() }
         }
+        .onChange(of: state.showCommandPalette) { _, open in
+            if open { paletteIndex = 0 }
+        }
+        .onAppear { installKeyMonitor() }
+        .onDisappear { removeKeyMonitor() }
         .task { await state.refreshMeetings() }
+    }
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Let Settings or modal alerts handle their own keys.
+            guard let win = NSApp.keyWindow, win.title == "Meeting Scribe" else { return event }
+
+            if state.showCommandPalette {
+                switch event.keyCode {
+                case 53: // Esc
+                    state.showCommandPalette = false
+                    return nil
+                case 125: // Down arrow
+                    paletteIndex += 1
+                    return nil
+                case 126: // Up arrow
+                    paletteIndex = max(0, paletteIndex - 1)
+                    return nil
+                case 36, 76: // Return / Enter
+                    paletteRunNonce += 1
+                    return nil
+                default:
+                    return event
+                }
+            }
+
+            if state.showShortcutsHelp {
+                if event.keyCode == 53 || event.charactersIgnoringModifiers == "?" {
+                    state.showShortcutsHelp = false
+                    return nil
+                }
+                return event
+            }
+
+            // Never intercept single-key shortcuts while typing in any text field or editor.
+            if win.firstResponder is NSText { return event }
+
+            let mods = event.modifierFlags.intersection([.command, .option, .control])
+            guard mods.isEmpty else { return event }
+
+            switch event.charactersIgnoringModifiers {
+            case "j":
+                state.selectAdjacentMeeting(delta: 1)
+                return nil
+            case "k":
+                state.selectAdjacentMeeting(delta: -1)
+                return nil
+            case "1":
+                if state.detail != nil { state.activeDetailTab = .summary; return nil }
+            case "2":
+                if state.detail != nil { state.activeDetailTab = .notes; return nil }
+            case "3":
+                if state.detail != nil { state.activeDetailTab = .transcript; return nil }
+            case "/":
+                state.focusSearchNonce += 1
+                return nil
+            case "c":
+                if state.activeTabCopyPayload() != nil { state.copyActiveTab(); return nil }
+            case "e":
+                if state.detail != nil { state.editTriggerNonce += 1; return nil }
+            case "?":
+                state.showShortcutsHelp.toggle()
+                return nil
+            default:
+                break
+            }
+            return event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
     }
 }
 
@@ -167,16 +291,9 @@ struct EmptyMeetingState: View {
 
 // MARK: - Sidebar
 
-enum SidebarFilter: String, CaseIterable, Identifiable {
-    case all = "All"
-    case unsynced = "Unsynced"
-    case failed = "Failed"
-    var id: String { rawValue }
-}
-
 struct MeetingListView: View {
     @EnvironmentObject var state: AppState
-    @State private var filter: SidebarFilter = .all
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -193,41 +310,49 @@ struct MeetingListView: View {
 
             Divider().overlay(Theme.hairline)
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    if sections.isEmpty {
-                        Text(emptyListMessage)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(Theme.inkTertiary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.top, 36)
-                    } else {
-                        ForEach(sections, id: \.title) { section in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(section.title.uppercased())
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .tracking(0.7)
-                                    .foregroundStyle(Theme.inkTertiary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.bottom, 2)
-                                ForEach(section.meetings) { m in
-                                    MeetingRow(
-                                        meeting: m,
-                                        isSelected: state.selectedMeetingID == m.id
-                                            || (state.isRecording && state.selectedMeetingID == nil
-                                                && m.id == state.recordingMeetingID)
-                                    )
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        state.selectedMeetingID = m.id
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if sections.isEmpty {
+                            Text(emptyListMessage)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(Theme.inkTertiary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.top, 36)
+                        } else {
+                            ForEach(sections, id: \.title) { section in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(section.title.uppercased())
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .tracking(0.7)
+                                        .foregroundStyle(Theme.inkTertiary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.bottom, 2)
+                                    ForEach(section.meetings) { m in
+                                        MeetingRow(
+                                            meeting: m,
+                                            isSelected: state.selectedMeetingID == m.id
+                                                || (state.isRecording && state.selectedMeetingID == nil
+                                                    && m.id == state.recordingMeetingID)
+                                        )
+                                        .id(m.id)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            state.selectedMeetingID = m.id
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 12)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 12)
+                .onChange(of: state.selectedMeetingID) { _, id in
+                    if let id {
+                        withAnimation(.easeOut(duration: 0.14)) { proxy.scrollTo(id) }
+                    }
+                }
             }
 
             Divider().overlay(Theme.hairline)
@@ -236,6 +361,11 @@ struct MeetingListView: View {
         .background(Theme.sidebar)
         .onChange(of: state.searchQuery) {
             Task { await state.refreshMeetings() }
+        }
+        .onChange(of: state.focusSearchNonce) {
+            if !(state.detail != nil && state.activeDetailTab == .transcript) {
+                searchFocused = true
+            }
         }
     }
 
@@ -248,6 +378,8 @@ struct MeetingListView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5))
                 .foregroundStyle(Theme.ink)
+                .focused($searchFocused)
+                .onExitCommand { searchFocused = false }
             if !state.searchQuery.isEmpty {
                 Button {
                     state.searchQuery = ""
@@ -257,14 +389,22 @@ struct MeetingListView: View {
                         .foregroundStyle(Theme.inkTertiary)
                 }
                 .buttonStyle(.plain)
+            } else {
+                Button {
+                    state.showCommandPalette = true
+                } label: {
+                    KbdCap(text: "⌘K")
+                }
+                .buttonStyle(.plain)
+                .help("Quick Switcher & Commands (⌘K)")
             }
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, 6.5)
+        .padding(.vertical, 6)
         .background(Theme.elevatedMuted, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 1)
+                .strokeBorder(searchFocused ? Theme.vermilion.opacity(0.45) : Theme.hairline, lineWidth: 1)
         )
     }
 
@@ -273,7 +413,7 @@ struct MeetingListView: View {
             ForEach(SidebarFilter.allCases) { item in
                 let count = badgeCount(for: item)
                 Button {
-                    withAnimation(.easeOut(duration: 0.14)) { filter = item }
+                    withAnimation(.easeOut(duration: 0.14)) { state.sidebarFilter = item }
                 } label: {
                     HStack(spacing: 4) {
                         Text(item.rawValue)
@@ -284,15 +424,15 @@ struct MeetingListView: View {
                                 .foregroundStyle(item == .failed ? Theme.amber : Theme.inkTertiary)
                         }
                     }
-                    .font(.system(size: 11, weight: filter == item ? .semibold : .medium))
-                    .foregroundStyle(filter == item ? Theme.ink : Theme.inkSecondary)
+                    .font(.system(size: 11, weight: state.sidebarFilter == item ? .semibold : .medium))
+                    .foregroundStyle(state.sidebarFilter == item ? Theme.ink : Theme.inkSecondary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(
-                        Capsule().fill(filter == item ? Theme.elevated : Color.clear)
+                        Capsule().fill(state.sidebarFilter == item ? Theme.elevated : Color.clear)
                     )
                     .overlay(
-                        Capsule().strokeBorder(filter == item ? Theme.hairlineStrong : Color.clear, lineWidth: 1)
+                        Capsule().strokeBorder(state.sidebarFilter == item ? Theme.hairlineStrong : Color.clear, lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -322,7 +462,7 @@ struct MeetingListView: View {
     }
 
     private var sidebarFooter: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Circle()
                 .fill(state.daemonUp ? Theme.sage : Theme.amber)
                 .frame(width: 6.5, height: 6.5)
@@ -332,52 +472,39 @@ struct MeetingListView: View {
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(Theme.inkTertiary)
             Spacer()
+            Button {
+                state.showShortcutsHelp.toggle()
+            } label: {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.inkSecondary)
+            }
+            .buttonStyle(.plain)
+            .help("Keyboard Shortcuts (⌘/ or ?)")
+
             SettingsLink {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 11.5))
                     .foregroundStyle(Theme.inkSecondary)
             }
             .buttonStyle(.plain)
-            .help("Open Settings")
+            .help("Open Settings (⌘,)")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
     }
 
     private var filteredMeetings: [Meeting] {
-        switch filter {
-        case .all:
-            return state.meetings
-        case .unsynced:
-            return state.meetings.filter { m in
-                let cloud = (m.outputs ?? []).filter { $0.status == "ok" && $0.target != "markdown" }
-                return m.status == "done" && cloud.isEmpty
-            }
-        case .failed:
-            return state.meetings.filter { m in
-                m.status == "failed" || (m.outputs ?? []).contains { $0.status == "failed" }
-            }
-        }
+        state.visibleMeetings()
     }
 
     private func badgeCount(for item: SidebarFilter) -> Int {
-        switch item {
-        case .all: return 0
-        case .unsynced:
-            return state.meetings.filter { m in
-                let cloud = (m.outputs ?? []).filter { $0.status == "ok" && $0.target != "markdown" }
-                return m.status == "done" && cloud.isEmpty
-            }.count
-        case .failed:
-            return state.meetings.filter { m in
-                m.status == "failed" || (m.outputs ?? []).contains { $0.status == "failed" }
-            }.count
-        }
+        item == .all ? 0 : state.visibleMeetings(for: item).count
     }
 
     private var emptyListMessage: String {
         if !state.searchQuery.isEmpty { return "No matching meetings." }
-        switch filter {
+        switch state.sidebarFilter {
         case .all: return "No meetings recorded yet."
         case .unsynced: return "Everything is synced."
         case .failed: return "No failed meetings."
@@ -737,16 +864,8 @@ struct LiveTranscriptPane: View {
 
 // MARK: - Meeting detail with segmented tabs
 
-enum DetailTab: String, CaseIterable, Identifiable {
-    case summary = "Summary"
-    case notes = "My Notes"
-    case transcript = "Transcript"
-    var id: String { rawValue }
-}
-
 struct MeetingDetailView: View {
     @EnvironmentObject var state: AppState
-    @State private var tab: DetailTab = .summary
     @State private var notesDraft: String = ""
     @State private var notesEditing = false
     @State private var titleDraft: String = ""
@@ -754,6 +873,7 @@ struct MeetingDetailView: View {
     @State private var summaryDraft: String = ""
     @State private var summaryEditing = false
     @State private var transcriptQuery: String = ""
+    @FocusState private var transcriptSearchFocused: Bool
     @State private var copiedFeedback = false
     @State private var confirmDelete = false
     @State private var confirmReprocess = false
@@ -771,7 +891,7 @@ struct MeetingDetailView: View {
                         if m.status == "failed", let err = m.error {
                             errorBox(m, err)
                         }
-                        switch tab {
+                        switch state.activeDetailTab {
                         case .summary:
                             summaryTabContent(m)
                         case .notes:
@@ -792,7 +912,29 @@ struct MeetingDetailView: View {
                 summaryEditing = false
                 notesEditing = false
                 transcriptQuery = ""
-                tab = .summary
+                state.activeDetailTab = .summary
+            }
+            .onChange(of: state.focusSearchNonce) {
+                if state.activeDetailTab == .transcript {
+                    transcriptSearchFocused = true
+                }
+            }
+            .onChange(of: state.editTriggerNonce) {
+                switch state.activeDetailTab {
+                case .notes:
+                    notesDraft = m.userNotes ?? ""
+                    notesEditing = true
+                default:
+                    if let s = m.summaryMd {
+                        summaryDraft = s
+                        summaryEditing = true
+                        state.activeDetailTab = .summary
+                    }
+                }
+            }
+            .onChange(of: state.renameTriggerNonce) {
+                titleDraft = m.displayTitle
+                titleEditing = true
             }
             .confirmationDialog("Delete this meeting?", isPresented: $confirmDelete) {
                 Button("Remove from list only") { state.deleteMeeting(m.id, deleteFiles: false) }
@@ -822,8 +964,9 @@ struct MeetingDetailView: View {
                 ForEach(DetailTab.allCases) { item in
                     let hasNotes = item == .notes && !(m.userNotes ?? "").isEmpty
                     let turnCount = item == .transcript ? transcriptLines(m.transcript ?? "").count : 0
+                    let selected = state.activeDetailTab == item
                     Button {
-                        withAnimation(.easeOut(duration: 0.14)) { tab = item }
+                        withAnimation(.easeOut(duration: 0.14)) { state.activeDetailTab = item }
                     } label: {
                         HStack(spacing: 5) {
                             Text(item.rawValue)
@@ -837,14 +980,14 @@ struct MeetingDetailView: View {
                                     .foregroundStyle(Theme.inkTertiary)
                             }
                         }
-                        .font(.system(size: 12, weight: tab == item ? .semibold : .medium))
-                        .foregroundStyle(tab == item ? Theme.ink : Theme.inkSecondary)
+                        .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? Theme.ink : Theme.inkSecondary)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5)
                         .background(
-                            Capsule().fill(tab == item ? Theme.elevated : Color.clear)
+                            Capsule().fill(selected ? Theme.elevated : Color.clear)
                         )
-                        .shadow(color: tab == item ? .black.opacity(0.08) : .clear, radius: 2, y: 1)
+                        .shadow(color: selected ? .black.opacity(0.08) : .clear, radius: 2, y: 1)
                     }
                     .buttonStyle(.plain)
                 }
@@ -856,7 +999,7 @@ struct MeetingDetailView: View {
             Spacer()
 
             Button {
-                copyActiveTab(m)
+                copyActiveTab()
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
@@ -865,7 +1008,8 @@ struct MeetingDetailView: View {
                 }
             }
             .buttonStyle(EditorialSecondaryButtonStyle())
-            .disabled(copyableText(m) == nil)
+            .disabled(state.activeTabCopyPayload() == nil)
+            .help("Copy active tab (⌘⇧C or C)")
 
             Menu {
                 Button("Rename…") {
@@ -875,7 +1019,7 @@ struct MeetingDetailView: View {
                 Button("Edit Summary") {
                     summaryDraft = m.summaryMd ?? ""
                     summaryEditing = true
-                    tab = .summary
+                    state.activeDetailTab = .summary
                 }
                 .disabled(m.summaryMd == nil)
                 Divider()
@@ -966,9 +1110,11 @@ struct MeetingDetailView: View {
         if summaryEditing {
             summaryEditor(m)
         } else if let summary = m.summaryMd {
-            StructuredMarkdownView(text: summary) { updated in
-                state.saveSummary(m.id, text: updated)
-            }
+            StructuredMarkdownView(
+                text: summary,
+                onCopiedSection: { section in state.showToast("Copied \(section)") },
+                onUpdate: { updated in state.saveSummary(m.id, text: updated) }
+            )
             .frame(maxWidth: .infinity, alignment: .leading)
         } else if m.isProcessing {
             HStack(spacing: 10) {
@@ -1084,6 +1230,8 @@ struct MeetingDetailView: View {
                         TextField("Filter transcript…", text: $transcriptQuery)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12.5))
+                            .focused($transcriptSearchFocused)
+                            .onExitCommand { transcriptSearchFocused = false }
                         if !transcriptQuery.isEmpty {
                             Button { transcriptQuery = "" } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -1215,18 +1363,8 @@ struct MeetingDetailView: View {
         titleEditing = false
     }
 
-    private func copyableText(_ m: Meeting) -> String? {
-        switch tab {
-        case .summary: return m.summaryMd
-        case .notes: return (m.userNotes ?? "").isEmpty ? nil : m.userNotes
-        case .transcript: return (m.transcript ?? "").isEmpty ? nil : m.transcript
-        }
-    }
-
-    private func copyActiveTab(_ m: Meeting) {
-        guard let text = copyableText(m) else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+    private func copyActiveTab() {
+        state.copyActiveTab()
         copiedFeedback = true
         Task {
             try? await Task.sleep(for: .seconds(1.4))
@@ -1364,7 +1502,7 @@ struct SyncInlineStrip: View {
 // MARK: - Structured block markdown renderer
 
 private enum MDBlock: Identifiable {
-    case heading(id: Int, level: Int, text: String)
+    case heading(id: Int, level: Int, text: String, sectionBody: String?)
     case callout(id: Int, text: String)
     case bullet(id: Int, text: String)
     case numbered(id: Int, marker: String, text: String)
@@ -1374,7 +1512,7 @@ private enum MDBlock: Identifiable {
 
     var id: Int {
         switch self {
-        case .heading(let id, _, _), .callout(let id, _), .bullet(let id, _),
+        case .heading(let id, _, _, _), .callout(let id, _), .bullet(let id, _),
              .numbered(let id, _, _), .checkbox(let id, _, _, _),
              .divider(let id), .paragraph(let id, _):
             return id
@@ -1382,9 +1520,10 @@ private enum MDBlock: Identifiable {
     }
 }
 
-/// Renders markdown into structured blocks with Bear-style callouts and interactive checkboxes.
+/// Renders markdown into structured blocks with Bear-style callouts, inline section copy, and interactive checkboxes.
 struct StructuredMarkdownView: View {
     let text: String
+    var onCopiedSection: ((String) -> Void)? = nil
     var onUpdate: ((String) -> Void)? = nil
 
     private var blocks: [MDBlock] {
@@ -1398,14 +1537,9 @@ struct StructuredMarkdownView: View {
             if trimmed == "---" || trimmed == "***" {
                 result.append(.divider(id: i))
                 i += 1
-            } else if trimmed.hasPrefix("### ") {
-                result.append(.heading(id: i, level: 3, text: String(trimmed.dropFirst(4))))
-                i += 1
-            } else if trimmed.hasPrefix("## ") {
-                result.append(.heading(id: i, level: 2, text: String(trimmed.dropFirst(3))))
-                i += 1
-            } else if trimmed.hasPrefix("# ") {
-                result.append(.heading(id: i, level: 1, text: String(trimmed.dropFirst(2))))
+            } else if let heading = parseMarkdownHeading(trimmed) {
+                let body = extractSectionBody(lines: lines, headingIndex: i, level: heading.level)
+                result.append(.heading(id: i, level: heading.level, text: heading.title, sectionBody: body))
                 i += 1
             } else if trimmed.hasPrefix("> ") {
                 var quoteLines: [String] = []
@@ -1453,13 +1587,19 @@ struct StructuredMarkdownView: View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(blocks) { block in
                 switch block {
-                case .heading(_, let level, let content):
-                    Text(inline(content))
-                        .font(headingFont(level))
-                        .foregroundStyle(Theme.ink)
-                        .padding(.top, level == 1 ? 10 : 8)
-                        .padding(.bottom, 1)
-                        .textSelection(.enabled)
+                case .heading(_, let level, let content, let sectionBody):
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(inline(content))
+                            .font(headingFont(level))
+                            .foregroundStyle(Theme.ink)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 8)
+                        if let sectionBody, !sectionBody.isEmpty {
+                            SectionCopyButton(text: sectionBody, sectionTitle: content, onCopied: onCopiedSection)
+                        }
+                    }
+                    .padding(.top, level == 1 ? 10 : 8)
+                    .padding(.bottom, 1)
 
                 case .callout(_, let content):
                     HStack(spacing: 0) {
@@ -1595,5 +1735,393 @@ struct StructuredMarkdownView: View {
                 .replacingOccurrences(of: "* [ ] ", with: "* [x] ")
         }
         onUpdate(lines.joined(separator: "\n"))
+    }
+}
+
+
+// MARK: - Command Palette (⌘K)
+
+private struct PaletteEntry: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    let icon: String
+    let shortcut: String?
+    let category: String
+    let action: () -> Void
+}
+
+struct CommandPaletteOverlay: View {
+    @EnvironmentObject var state: AppState
+    @Binding var selectedIndex: Int
+    @Binding var runNonce: Int
+    @State private var query = ""
+    @FocusState private var queryFocused: Bool
+
+    private var entries: [PaletteEntry] {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let all = commandEntries + meetingEntries
+        guard !q.isEmpty else { return Array(all.prefix(14)) }
+        let words = q.split(separator: " ")
+        return all.filter { entry in
+            let haystack = "\(entry.title) \(entry.subtitle ?? "") \(entry.category)".lowercased()
+            return words.allSatisfy { haystack.contains($0) }
+        }
+    }
+
+    private var commandEntries: [PaletteEntry] {
+        var list: [PaletteEntry] = []
+
+        if state.isRecording {
+            list.append(PaletteEntry(
+                id: "cmd-stop", title: "Stop Recording", subtitle: "Finish and process in background",
+                icon: "stop.circle.fill", shortcut: "⌘R", category: "Recording",
+                action: { state.stopRecording() }
+            ))
+        } else if state.daemonUp {
+            list.append(PaletteEntry(
+                id: "cmd-rec", title: "Start Recording", subtitle: "Capture system audio + microphone",
+                icon: "record.circle", shortcut: "⌘R", category: "Recording",
+                action: { state.selectedMeetingID = nil; state.startRecording() }
+            ))
+        }
+
+        if let m = state.detail {
+            if m.summaryMd != nil {
+                list.append(PaletteEntry(
+                    id: "cmd-copy-actions", title: "Copy Action Items", subtitle: rowTitle(m),
+                    icon: "checklist", shortcut: "⌘⇧A", category: "Copy",
+                    action: { state.copySection(matching: "action item", label: "Action Items") }
+                ))
+                list.append(PaletteEntry(
+                    id: "cmd-copy-decisions", title: "Copy Key Decisions", subtitle: rowTitle(m),
+                    icon: "sparkles", shortcut: "⌘⇧D", category: "Copy",
+                    action: { state.copySection(matching: "key decision", label: "Key Decisions") }
+                ))
+            }
+            if state.activeTabCopyPayload() != nil {
+                list.append(PaletteEntry(
+                    id: "cmd-copy-active", title: "Copy \(state.activeDetailTab.rawValue)", subtitle: rowTitle(m),
+                    icon: "doc.on.doc", shortcut: "⌘⇧C", category: "Copy",
+                    action: { state.copyActiveTab() }
+                ))
+            }
+            list.append(PaletteEntry(
+                id: "cmd-tab-sum", title: "Switch to Summary", subtitle: nil,
+                icon: "doc.text", shortcut: "⌘1", category: "Navigate",
+                action: { state.activeDetailTab = .summary }
+            ))
+            list.append(PaletteEntry(
+                id: "cmd-tab-notes", title: "Switch to My Notes", subtitle: nil,
+                icon: "note.text", shortcut: "⌘2", category: "Navigate",
+                action: { state.activeDetailTab = .notes }
+            ))
+            list.append(PaletteEntry(
+                id: "cmd-tab-tx", title: "Switch to Transcript", subtitle: nil,
+                icon: "text.bubble", shortcut: "⌘3", category: "Navigate",
+                action: { state.activeDetailTab = .transcript }
+            ))
+            list.append(PaletteEntry(
+                id: "cmd-edit", title: "Edit \(state.activeDetailTab == .notes ? "My Notes" : "Summary")",
+                subtitle: rowTitle(m), icon: "pencil", shortcut: "⌘E", category: "Meeting",
+                action: { state.editTriggerNonce += 1 }
+            ))
+            list.append(PaletteEntry(
+                id: "cmd-rename", title: "Rename Meeting", subtitle: rowTitle(m),
+                icon: "character.cursor.ibeam", shortcut: "⌘⇧R", category: "Meeting",
+                action: { state.renameTriggerNonce += 1 }
+            ))
+            if !m.isProcessing {
+                list.append(PaletteEntry(
+                    id: "cmd-resum", title: "Re-summarize Meeting", subtitle: "Reuse existing transcript",
+                    icon: "arrow.clockwise", shortcut: nil, category: "Meeting",
+                    action: { state.reprocess(m.id, reuseTranscript: true) }
+                ))
+            }
+            if m.summaryMd != nil {
+                for integ in (state.integrations?.outputs ?? []) where integ.configured {
+                    list.append(PaletteEntry(
+                        id: "cmd-push-\(integ.key)", title: "Push to \(integ.label)", subtitle: rowTitle(m),
+                        icon: "arrow.up.forward.square", shortcut: nil, category: "Sync",
+                        action: { state.push(m.id, target: integ.key) }
+                    ))
+                }
+            }
+            list.append(PaletteEntry(
+                id: "cmd-finder", title: "Reveal Meeting in Finder", subtitle: rowTitle(m),
+                icon: "folder", shortcut: nil, category: "Meeting",
+                action: { state.revealInFinder(m) }
+            ))
+        }
+
+        for f in SidebarFilter.allCases {
+            list.append(PaletteEntry(
+                id: "cmd-filter-\(f.rawValue)", title: "Filter Sidebar: \(f.rawValue)", subtitle: nil,
+                icon: "line.3.horizontal.decrease.circle", shortcut: nil, category: "Navigate",
+                action: { state.sidebarFilter = f }
+            ))
+        }
+
+        list.append(PaletteEntry(
+            id: "cmd-shortcuts", title: "Keyboard Shortcuts", subtitle: "View all keybindings",
+            icon: "keyboard", shortcut: "⌘/", category: "Help",
+            action: { state.showShortcutsHelp = true }
+        ))
+
+        return list
+    }
+
+    private var meetingEntries: [PaletteEntry] {
+        state.meetings.map { m in
+            var parts: [String] = []
+            if let d = meetingDate(m) {
+                parts.append(d.formatted(.dateTime.month(.abbreviated).day().hour().minute()))
+            }
+            if let sec = m.durationSec { parts.append(durationText(sec)) }
+            return PaletteEntry(
+                id: "mtg-\(m.id)",
+                title: rowTitle(m),
+                subtitle: parts.isEmpty ? nil : parts.joined(separator: " · "),
+                icon: m.status == "recording" ? "record.circle.fill" : "doc.plaintext",
+                shortcut: nil,
+                category: "Meetings",
+                action: { state.selectedMeetingID = m.id }
+            )
+        }
+    }
+
+    var body: some View {
+        let items = entries
+        let clampedIndex = items.isEmpty ? 0 : min(max(selectedIndex, 0), items.count - 1)
+
+        ZStack(alignment: .top) {
+            Color.black.opacity(0.32)
+                .ignoresSafeArea()
+                .onTapGesture { state.showCommandPalette = false }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Theme.inkTertiary)
+                    TextField("Jump to a meeting or run a command…", text: $query)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 14))
+                        .foregroundStyle(Theme.ink)
+                        .focused($queryFocused)
+                    KbdCap(text: "ESC")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+
+                Divider().overlay(Theme.hairline)
+
+                if items.isEmpty {
+                    Text("No matching meetings or commands.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.inkTertiary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 2) {
+                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                                    let isActive = idx == clampedIndex
+                                    Button {
+                                        execute(item)
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: item.icon)
+                                                .font(.system(size: 12.5))
+                                                .foregroundStyle(isActive ? Theme.vermilion : Theme.inkSecondary)
+                                                .frame(width: 18)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(item.title)
+                                                    .font(.system(size: 13, weight: isActive ? .semibold : .medium))
+                                                    .foregroundStyle(Theme.ink)
+                                                    .lineLimit(1)
+                                                if let sub = item.subtitle {
+                                                    Text(sub)
+                                                        .font(.system(size: 11))
+                                                        .foregroundStyle(Theme.inkTertiary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            Spacer(minLength: 8)
+                                            Text(item.category)
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(Theme.inkTertiary)
+                                            if let key = item.shortcut {
+                                                KbdCap(text: key)
+                                            }
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7.5)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(isActive ? Theme.activeRow : Color.clear)
+                                        )
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id(item.id)
+                                    .onHover { over in
+                                        if over { selectedIndex = idx }
+                                    }
+                                }
+                            }
+                            .padding(8)
+                        }
+                        .frame(maxHeight: 340)
+                        .onChange(of: clampedIndex) { _, idx in
+                            if items.indices.contains(idx) {
+                                proxy.scrollTo(items[idx].id)
+                            }
+                        }
+                    }
+                }
+
+                Divider().overlay(Theme.hairline)
+
+                HStack(spacing: 14) {
+                    HStack(spacing: 4) { KbdCap(text: "↑"); KbdCap(text: "↓"); Text("Navigate") }
+                    HStack(spacing: 4) { KbdCap(text: "↵"); Text("Run") }
+                    Spacer()
+                    Text("\(items.count) results").monospacedDigit()
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.inkTertiary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Theme.sidebar.opacity(0.6))
+            }
+            .frame(width: 520)
+            .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Theme.hairlineStrong, lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.32), radius: 28, y: 12)
+            .padding(.top, 64)
+        }
+        .onAppear {
+            query = ""
+            selectedIndex = 0
+            queryFocused = true
+        }
+        .onChange(of: query) {
+            selectedIndex = 0
+        }
+        .onChange(of: selectedIndex) { _, newVal in
+            if !items.isEmpty && newVal >= items.count {
+                selectedIndex = items.count - 1
+            }
+        }
+        .onChange(of: runNonce) {
+            if items.indices.contains(clampedIndex) {
+                execute(items[clampedIndex])
+            }
+        }
+    }
+
+    private func execute(_ item: PaletteEntry) {
+        state.showCommandPalette = false
+        item.action()
+    }
+}
+
+// MARK: - Keyboard Shortcuts Cheatsheet (⌘/ or ?)
+
+struct ShortcutsHelpOverlay: View {
+    @EnvironmentObject var state: AppState
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.32)
+                .ignoresSafeArea()
+                .onTapGesture { state.showShortcutsHelp = false }
+
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text("Keyboard Shortcuts")
+                        .font(Theme.serifTitle(20))
+                        .foregroundStyle(Theme.ink)
+                    Spacer()
+                    Button {
+                        state.showShortcutsHelp = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.inkSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(Theme.elevatedMuted, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(alignment: .top, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        shortcutGroup("Navigation", rows: [
+                            ("Quick Switcher & Commands", ["⌘K"]),
+                            ("Next / Previous Meeting", ["⌥↓", "⌥↑"]),
+                            ("Next / Previous (Linear)", ["J", "K"]),
+                            ("Summary / Notes / Transcript", ["⌘1", "⌘2", "⌘3"]),
+                            ("Search Meetings or Transcript", ["⌘F", "/"]),
+                            ("Show Shortcuts", ["⌘/", "?"])
+                        ])
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        shortcutGroup("Meeting & Copy", rows: [
+                            ("Copy Active View", ["⌘⇧C", "C"]),
+                            ("Copy Action Items", ["⌘⇧A"]),
+                            ("Copy Key Decisions", ["⌘⇧D"]),
+                            ("Edit Summary or Notes", ["⌘E", "E"]),
+                            ("Rename Meeting", ["⌘⇧R"]),
+                            ("Start / Stop Recording", ["⌘R"])
+                        ])
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Text("Single-key shortcuts (J, K, 1–3, C, E, /, ?) automatically pause while you type in any text field.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.inkTertiary)
+            }
+            .padding(22)
+            .frame(width: 580)
+            .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Theme.hairlineStrong, lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.32), radius: 28, y: 12)
+        }
+    }
+
+    private func shortcutGroup(_ title: String, rows: [(String, [String])]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .semibold))
+                .tracking(0.7)
+                .foregroundStyle(Theme.inkTertiary)
+            VStack(spacing: 6) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    HStack(spacing: 8) {
+                        Text(row.0)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.ink)
+                        Spacer(minLength: 8)
+                        HStack(spacing: 4) {
+                            ForEach(row.1, id: \.self) { cap in
+                                KbdCap(text: cap)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

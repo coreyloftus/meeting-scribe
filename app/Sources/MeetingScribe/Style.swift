@@ -308,7 +308,111 @@ struct SyncMicroBadge: View {
     }
 }
 
+// MARK: - Keycap badge & section copy button
+
+/// Subtle tactile keycap used in the command palette and shortcuts sheet.
+struct KbdCap: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+            .foregroundStyle(Theme.inkSecondary)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 2)
+            .background(Theme.elevatedMuted, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(Theme.hairlineStrong, lineWidth: 0.75)
+            )
+    }
+}
+
+/// Quiet inline copy button aligned with markdown section headings.
+struct SectionCopyButton: View {
+    let text: String
+    let sectionTitle: String
+    var onCopied: ((String) -> Void)? = nil
+    @State private var hovering = false
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            onCopied?(sectionTitle)
+            copied = true
+            Task {
+                try? await Task.sleep(for: .seconds(1.4))
+                copied = false
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 10, weight: copied ? .bold : .medium))
+                Text(copied ? "Copied" : "Copy")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(copied ? Theme.sage : hovering ? Theme.ink : Theme.inkTertiary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                Capsule().fill(copied ? Theme.sageSoft : hovering ? Theme.elevatedMuted : Color.clear)
+            )
+            .overlay(
+                Capsule().strokeBorder(copied ? Theme.sage.opacity(0.28)
+                                       : hovering ? Theme.hairline : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .animation(.easeOut(duration: 0.12), value: copied)
+        .help("Copy \(sectionTitle)")
+    }
+}
+
 // MARK: - Formatting helpers
+
+/// Extracts the raw markdown body under the first heading matching `keyword` (case-insensitive).
+func markdownSectionBody(in markdown: String, matching keyword: String) -> String? {
+    let lines = markdown.components(separatedBy: "\n")
+    let needle = keyword.lowercased()
+    var i = 0
+    while i < lines.count {
+        let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+        if let heading = parseMarkdownHeading(trimmed), heading.title.lowercased().contains(needle) {
+            return extractSectionBody(lines: lines, headingIndex: i, level: heading.level)
+        }
+        i += 1
+    }
+    return nil
+}
+
+/// Parses a `#` / `##` / `###` markdown heading line into its level and clean title.
+func parseMarkdownHeading(_ trimmedLine: String) -> (level: Int, title: String)? {
+    if trimmedLine.hasPrefix("### ") { return (3, String(trimmedLine.dropFirst(4))) }
+    if trimmedLine.hasPrefix("## ") { return (2, String(trimmedLine.dropFirst(3))) }
+    if trimmedLine.hasPrefix("# ") { return (1, String(trimmedLine.dropFirst(2))) }
+    return nil
+}
+
+/// Collects all markdown lines under a heading until the next heading of equal or higher level.
+func extractSectionBody(lines: [String], headingIndex: Int, level: Int) -> String? {
+    var collected: [String] = []
+    var j = headingIndex + 1
+    while j < lines.count {
+        let cur = lines[j].trimmingCharacters(in: .whitespaces)
+        if let next = parseMarkdownHeading(cur), next.level <= level {
+            break
+        }
+        collected.append(lines[j])
+        j += 1
+    }
+    let body = collected.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    return body.isEmpty ? nil : body
+}
 
 /// Splits a stored "Speaker: text" transcript into (speaker, text) lines.
 func transcriptLines(_ transcript: String) -> [(speaker: String, text: String)] {
