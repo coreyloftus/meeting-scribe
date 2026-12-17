@@ -1768,6 +1768,7 @@ private struct PaletteEntry: Identifiable {
 
 struct CommandPaletteOverlay: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.openSettings) private var openSettings
     @Binding var selectedIndex: Int
     @Binding var runNonce: Int
     @State private var query = ""
@@ -1876,6 +1877,12 @@ struct CommandPaletteOverlay: View {
                 action: { state.sidebarFilter = f }
             ))
         }
+
+        list.append(PaletteEntry(
+            id: "cmd-settings", title: "Open Settings", subtitle: "Destinations & System Health",
+            icon: "gearshape", shortcut: "⌘,", category: "Navigate",
+            action: { openSettings() }
+        ))
 
         list.append(PaletteEntry(
             id: "cmd-shortcuts", title: "Keyboard Shortcuts", subtitle: "View all keybindings",
@@ -2084,6 +2091,7 @@ struct ShortcutsHelpOverlay: View {
                             ("Next / Previous (Linear)", ["J", "K"]),
                             ("Summary / Transcript / Notes", ["⌘1", "⌘2", "⌘3"]),
                             ("Search Meetings or Transcript", ["⌘F", "/"]),
+                            ("Open Settings", ["⌘,"]),
                             ("Show Shortcuts", ["⌘/", "?"])
                         ])
                     }
@@ -2097,6 +2105,12 @@ struct ShortcutsHelpOverlay: View {
                             ("Edit Summary or Notes", ["⌘E", "E"]),
                             ("Rename Meeting", ["⌘⇧R"]),
                             ("Start / Stop Recording", ["⌘R"])
+                        ])
+
+                        shortcutGroup("Settings Window", rows: [
+                            ("Move Focus", ["Tab", "↑↓"]),
+                            ("Toggle / Activate", ["Space", "⏎"]),
+                            ("Switch Pane", ["⌥←", "⌥→"])
                         ])
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)

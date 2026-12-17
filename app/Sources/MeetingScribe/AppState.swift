@@ -19,6 +19,12 @@ enum DetailTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case destinations = "Destinations"
+    case health = "System Health"
+    var id: String { rawValue }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var client: DaemonClient?
@@ -36,6 +42,7 @@ final class AppState: ObservableObject {
     @Published var stopping = false
     @Published var liveTranscript: LiveTranscript?
     @Published var activeDetailTab: DetailTab = .summary
+    @Published var activeSettingsTab: SettingsTab = .destinations
     @Published var sidebarFilter: SidebarFilter = .all
     @Published var showCommandPalette = false
     @Published var showShortcutsHelp = false
@@ -45,6 +52,13 @@ final class AppState: ObservableObject {
     @Published var toastMessage: String?
     /// Set by MenuBarLabel, which has access to SwiftUI's openWindow action.
     var openMainWindow: (() -> Void)?
+    /// Weak handle to the Settings window so shortcuts route cleanly to the active window.
+    weak var settingsWindow: NSWindow?
+
+    var isSettingsKeyWindow: Bool {
+        guard let settingsWindow else { return false }
+        return NSApp.keyWindow === settingsWindow
+    }
 
     private var eventTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
@@ -378,6 +392,13 @@ final class AppState: ObservableObject {
         guard let idx = tabs.firstIndex(of: activeDetailTab) else { return }
         let next = min(max(idx + delta, 0), tabs.count - 1)
         activeDetailTab = tabs[next]
+    }
+
+    func selectAdjacentSettingsTab(delta: Int) {
+        let tabs = SettingsTab.allCases
+        guard let idx = tabs.firstIndex(of: activeSettingsTab) else { return }
+        let next = min(max(idx + delta, 0), tabs.count - 1)
+        activeSettingsTab = tabs[next]
     }
 
     func showToast(_ message: String) {
