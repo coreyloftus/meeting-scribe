@@ -62,10 +62,14 @@ struct AppCommands: Commands {
 
             Button("Summary Tab") { state.activeDetailTab = .summary }
                 .keyboardShortcut("1", modifiers: .command)
-            Button("My Notes Tab") { state.activeDetailTab = .notes }
-                .keyboardShortcut("2", modifiers: .command)
             Button("Transcript Tab") { state.activeDetailTab = .transcript }
+                .keyboardShortcut("2", modifiers: .command)
+            Button("My Notes Tab") { state.activeDetailTab = .notes }
                 .keyboardShortcut("3", modifiers: .command)
+            Button("Previous Tab") { state.selectAdjacentDetailTab(delta: -1) }
+                .disabled(state.detail == nil)
+            Button("Next Tab") { state.selectAdjacentDetailTab(delta: 1) }
+                .disabled(state.detail == nil)
 
             Divider()
 

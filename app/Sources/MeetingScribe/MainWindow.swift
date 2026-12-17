@@ -119,10 +119,25 @@ struct MainWindow: View {
                 return event
             }
 
-            // Never intercept single-key shortcuts while typing in any text field or editor.
+            // Never intercept navigation keys while typing in any text field or editor.
             if win.firstResponder is NSText { return event }
 
             let mods = event.modifierFlags.intersection([.command, .option, .control])
+
+            // ⌥← / ⌥→ switches detail tabs without breaking Option-arrow word jump inside editors.
+            if mods == .option, state.detail != nil {
+                switch event.keyCode {
+                case 123: // Left arrow
+                    state.selectAdjacentDetailTab(delta: -1)
+                    return nil
+                case 124: // Right arrow
+                    state.selectAdjacentDetailTab(delta: 1)
+                    return nil
+                default:
+                    break
+                }
+            }
+
             guard mods.isEmpty else { return event }
 
             switch event.charactersIgnoringModifiers {
@@ -135,9 +150,9 @@ struct MainWindow: View {
             case "1":
                 if state.detail != nil { state.activeDetailTab = .summary; return nil }
             case "2":
-                if state.detail != nil { state.activeDetailTab = .notes; return nil }
-            case "3":
                 if state.detail != nil { state.activeDetailTab = .transcript; return nil }
+            case "3":
+                if state.detail != nil { state.activeDetailTab = .notes; return nil }
             case "/":
                 state.focusSearchNonce += 1
                 return nil
@@ -1812,14 +1827,14 @@ struct CommandPaletteOverlay: View {
                 action: { state.activeDetailTab = .summary }
             ))
             list.append(PaletteEntry(
-                id: "cmd-tab-notes", title: "Switch to My Notes", subtitle: nil,
-                icon: "note.text", shortcut: "⌘2", category: "Navigate",
-                action: { state.activeDetailTab = .notes }
+                id: "cmd-tab-tx", title: "Switch to Transcript", subtitle: nil,
+                icon: "text.bubble", shortcut: "⌘2", category: "Navigate",
+                action: { state.activeDetailTab = .transcript }
             ))
             list.append(PaletteEntry(
-                id: "cmd-tab-tx", title: "Switch to Transcript", subtitle: nil,
-                icon: "text.bubble", shortcut: "⌘3", category: "Navigate",
-                action: { state.activeDetailTab = .transcript }
+                id: "cmd-tab-notes", title: "Switch to My Notes", subtitle: nil,
+                icon: "note.text", shortcut: "⌘3", category: "Navigate",
+                action: { state.activeDetailTab = .notes }
             ))
             list.append(PaletteEntry(
                 id: "cmd-edit", title: "Edit \(state.activeDetailTab == .notes ? "My Notes" : "Summary")",
@@ -2065,8 +2080,9 @@ struct ShortcutsHelpOverlay: View {
                         shortcutGroup("Navigation", rows: [
                             ("Quick Switcher & Commands", ["⌘K"]),
                             ("Next / Previous Meeting", ["⌥↓", "⌥↑"]),
+                            ("Next / Previous Tab", ["⌥←", "⌥→"]),
                             ("Next / Previous (Linear)", ["J", "K"]),
-                            ("Summary / Notes / Transcript", ["⌘1", "⌘2", "⌘3"]),
+                            ("Summary / Transcript / Notes", ["⌘1", "⌘2", "⌘3"]),
                             ("Search Meetings or Transcript", ["⌘F", "/"]),
                             ("Show Shortcuts", ["⌘/", "?"])
                         ])

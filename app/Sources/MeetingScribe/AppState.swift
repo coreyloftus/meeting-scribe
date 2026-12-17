@@ -14,8 +14,8 @@ enum SidebarFilter: String, CaseIterable, Identifiable {
 
 enum DetailTab: String, CaseIterable, Identifiable {
     case summary = "Summary"
-    case notes = "My Notes"
     case transcript = "Transcript"
+    case notes = "My Notes"
     var id: String { rawValue }
 }
 
@@ -50,6 +50,7 @@ final class AppState: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var bootstrapped = false
+    private var hasAutoSelectedInitial = false
 
     init() {
         // MenuBarExtra content views only appear when clicked, so kick the
@@ -200,6 +201,12 @@ final class AppState: ObservableObject {
         guard let c = client else { return }
         if let m = try? await c.meetings(query: searchQuery.isEmpty ? nil : searchQuery) {
             meetings = m
+            if !hasAutoSelectedInitial && selectedMeetingID == nil && !isRecording && searchQuery.isEmpty,
+               let first = m.first {
+                hasAutoSelectedInitial = true
+                selectedMeetingID = first.id
+                await refreshDetail()
+            }
         }
     }
 
@@ -364,6 +371,13 @@ final class AppState: ObservableObject {
         }
         let next = min(max(idx + delta, 0), list.count - 1)
         selectedMeetingID = list[next].id
+    }
+
+    func selectAdjacentDetailTab(delta: Int) {
+        let tabs = DetailTab.allCases
+        guard let idx = tabs.firstIndex(of: activeDetailTab) else { return }
+        let next = min(max(idx + delta, 0), tabs.count - 1)
+        activeDetailTab = tabs[next]
     }
 
     func showToast(_ message: String) {

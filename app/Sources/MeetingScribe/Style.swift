@@ -328,7 +328,7 @@ struct KbdCap: View {
     }
 }
 
-/// Quiet inline copy button aligned with markdown section headings.
+/// Quiet icon-only inline copy button aligned with markdown section headings.
 struct SectionCopyButton: View {
     let text: String
     let sectionTitle: String
@@ -347,35 +347,33 @@ struct SectionCopyButton: View {
                 copied = false
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 10, weight: copied ? .bold : .medium))
-                Text(copied ? "Copied" : "Copy")
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .foregroundStyle(copied ? Theme.sage : hovering ? Theme.ink : Theme.inkTertiary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(
-                Capsule().fill(copied ? Theme.sageSoft : hovering ? Theme.elevatedMuted : Color.clear)
-            )
-            .overlay(
-                Capsule().strokeBorder(copied ? Theme.sage.opacity(0.28)
-                                       : hovering ? Theme.hairline : Color.clear, lineWidth: 1)
-            )
-            .contentShape(Capsule())
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 11, weight: copied ? .bold : .medium))
+                .foregroundStyle(copied ? Theme.sage : hovering ? Theme.ink : Theme.inkTertiary)
+                .frame(width: 24, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(copied ? Theme.sageSoft : hovering ? Theme.elevatedMuted : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(copied ? Theme.sage.opacity(0.28)
+                                      : hovering ? Theme.hairline : Color.clear, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.12), value: hovering)
         .animation(.easeOut(duration: 0.12), value: copied)
-        .help("Copy \(sectionTitle)")
+        .accessibilityLabel("Copy \(sectionTitle)")
+        .help(copied ? "Copied \(sectionTitle)" : "Copy \(sectionTitle)")
     }
 }
 
 // MARK: - Formatting helpers
 
-/// Extracts the raw markdown body under the first heading matching `keyword` (case-insensitive).
+/// Extracts the raw markdown section (heading + body) for the first heading matching `keyword`.
 func markdownSectionBody(in markdown: String, matching keyword: String) -> String? {
     let lines = markdown.components(separatedBy: "\n")
     let needle = keyword.lowercased()
@@ -398,20 +396,22 @@ func parseMarkdownHeading(_ trimmedLine: String) -> (level: Int, title: String)?
     return nil
 }
 
-/// Collects all markdown lines under a heading until the next heading of equal or higher level.
+/// Collects a heading line plus all markdown lines beneath it until the next heading of equal or higher level.
 func extractSectionBody(lines: [String], headingIndex: Int, level: Int) -> String? {
-    var collected: [String] = []
+    var bodyLines: [String] = []
     var j = headingIndex + 1
     while j < lines.count {
         let cur = lines[j].trimmingCharacters(in: .whitespaces)
         if let next = parseMarkdownHeading(cur), next.level <= level {
             break
         }
-        collected.append(lines[j])
+        bodyLines.append(lines[j])
         j += 1
     }
-    let body = collected.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    return body.isEmpty ? nil : body
+    let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !body.isEmpty else { return nil }
+    let headingLine = lines[headingIndex].trimmingCharacters(in: .whitespaces)
+    return "\(headingLine)\n\(body)"
 }
 
 /// Splits a stored "Speaker: text" transcript into (speaker, text) lines.
