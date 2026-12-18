@@ -58,6 +58,7 @@ final class AppState: ObservableObject {
     @Published var focusSearchNonce = 0
     @Published var editTriggerNonce = 0
     @Published var renameTriggerNonce = 0
+    @Published var pendingRenameMeetingID: String?
     @Published var toastMessage: String?
     /// Set by MenuBarLabel, which has access to SwiftUI's openWindow action.
     var openMainWindow: (() -> Void)?
@@ -719,12 +720,26 @@ final class AppState: ObservableObject {
         copyText(payload.text, label: payload.label)
     }
 
-    func copySection(matching keyword: String, label: String) {
-        guard let summary = detail?.summaryMd,
+    func startRenaming(_ meeting: Meeting) {
+        if selectedMeetingID == meeting.id && detail?.id == meeting.id {
+            renameTriggerNonce += 1
+        } else {
+            pendingRenameMeetingID = meeting.id
+            selectedMeetingID = meeting.id
+        }
+    }
+
+    func copyMeetingSection(_ meeting: Meeting, matching keyword: String, label: String) {
+        guard let summary = meeting.summaryMd,
               let body = markdownSectionBody(in: summary, matching: keyword) else {
             showToast("No \(label) section in this meeting")
             return
         }
         copyText(body, label: label)
+    }
+
+    func copySection(matching keyword: String, label: String) {
+        guard let m = detail else { return }
+        copyMeetingSection(m, matching: keyword, label: label)
     }
 }

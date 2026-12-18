@@ -200,9 +200,11 @@ struct TopBar: ToolbarContent {
         if state.isRecording {
             ToolbarItemGroup(placement: .automatic) {
                 Toggle(isOn: $showNotes) { Label("Notes", systemImage: "note.text") }
+                    .labelStyle(.iconOnly)
                     .disabled(showNotes && !showTranscript)
                     .help(showNotes ? "Hide notes pane" : "Show notes pane")
                 Toggle(isOn: $showTranscript) { Label("Transcript", systemImage: "text.bubble") }
+                    .labelStyle(.iconOnly)
                     .disabled(showTranscript && !showNotes)
                     .help(showTranscript ? "Hide live transcript" : "Show live transcript")
             }
@@ -211,7 +213,7 @@ struct TopBar: ToolbarContent {
             SettingsLink {
                 Image(systemName: "gearshape")
             }
-            .help("Settings (⌘,)")
+            .help("Settings · ⌘,")
         }
         if #available(macOS 26.0, *) {
             ToolbarSpacer(.fixed)
@@ -249,15 +251,13 @@ struct TopBar: ToolbarContent {
                 state.selectedMeetingID = nil
                 state.startRecording()
             } label: {
-                HStack(spacing: 5) {
-                    Circle().fill(.white).frame(width: 7, height: 7)
-                    Text("Record")
-                }
+                Image(systemName: "record.circle.fill")
+                    .font(.system(size: 13))
             }
             .buttonStyle(EditorialPrimaryButtonStyle())
             .accessibilityLabel("Record")
             .disabled(!state.daemonUp)
-            .help(state.daemonUp ? "Start recording system audio + mic (⌘R)"
+            .help(state.daemonUp ? "Start recording · ⌘R"
                                  : "Background service not running")
         }
     }
@@ -333,6 +333,7 @@ struct MeetingListView: View {
     @FocusState private var searchFocused: Bool
     @State private var folderSheet: FolderSheetMode?
     @State private var folderToDelete: MeetingFolder?
+    @State private var meetingToDelete: Meeting?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -459,6 +460,25 @@ struct MeetingListView: View {
         } message: {
             Text("Meetings in this folder are kept and moved to Unfiled.")
         }
+        .confirmationDialog(
+            "Delete “\(meetingToDelete.map(rowTitle) ?? "")”?",
+            isPresented: Binding(
+                get: { meetingToDelete != nil },
+                set: { if !$0 { meetingToDelete = nil } }
+            )
+        ) {
+            Button("Remove from list only") {
+                if let m = meetingToDelete { state.deleteMeeting(m.id, deleteFiles: false) }
+                meetingToDelete = nil
+            }
+            Button("Delete audio & files too", role: .destructive) {
+                if let m = meetingToDelete { state.deleteMeeting(m.id, deleteFiles: true) }
+                meetingToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { meetingToDelete = nil }
+        } message: {
+            Text("Remote pages (Notion/Google) are never touched.")
+        }
     }
 
     private var searchField: some View {
@@ -528,8 +548,17 @@ struct MeetingListView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .help(filterHelp(for: item))
             }
             Spacer()
+        }
+    }
+
+    private func filterHelp(for item: SidebarFilter) -> String {
+        switch item {
+        case .all: return "Show all meetings"
+        case .unsynced: return "Show meetings not synced to cloud"
+        case .failed: return "Show meetings with failed processing or sync"
         }
     }
 
@@ -538,9 +567,25 @@ struct MeetingListView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     if !state.folders.isEmpty {
-                        folderChip(label: "All Folders", count: nil, icon: "folder", selected: state.selectedFolderFilter == nil) {
+                        Button {
                             withAnimation(.easeOut(duration: 0.14)) { state.selectedFolderFilter = nil }
+                        } label: {
+                            Image(systemName: "tray.full")
+                                .font(.system(size: 10.5, weight: state.selectedFolderFilter == nil ? .semibold : .medium))
+                                .foregroundStyle(state.selectedFolderFilter == nil ? Theme.ink : Theme.inkSecondary)
+                                .frame(width: 24, height: 22)
+                                .background(Capsule().fill(state.selectedFolderFilter == nil ? Theme.elevated : Color.clear))
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        state.selectedFolderFilter == nil ? Theme.vermilion.opacity(0.45) : Theme.hairline,
+                                        lineWidth: 1
+                                    )
+                                )
                         }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("Show all folders")
+
                         ForEach(state.folders) { folder in
                             let selected = state.selectedFolderFilter == folder.id
                             folderChip(
@@ -553,10 +598,16 @@ struct MeetingListView: View {
                                     state.selectedFolderFilter = selected ? nil : folder.id
                                 }
                             }
-                            .help(folder.t3Project.map { "T3 Code project: \(shortProjectName($0))" }
-                                  ?? "Uses default T3 Code project")
+                            .help(folder.t3Project.map { "\(folder.name) · T3 Code: \(state.t3ProjectDisplayName(for: $0))" }
+                                  ?? "\(folder.name) · uses default T3 Code project")
                             .contextMenu {
-                                Button("Edit Folder…") { folderSheet = .edit(folder) }
+                                Button(selected ? "Show All Folders" : "Filter by \(folder.name)") {
+                                    state.selectedFolderFilter = selected ? nil : folder.id
+                                }
+                                Button("Edit Folder…") {
+                                    Task { await state.refreshT3Projects() }
+                                    folderSheet = .edit(folder)
+                                }
                                 Divider()
                                 Button("Delete Folder…", role: .destructive) { folderToDelete = folder }
                             }
@@ -569,53 +620,25 @@ struct MeetingListView: View {
                                     state.selectedFolderFilter = selected ? nil : "__unfiled__"
                                 }
                             }
+                            .help("Show meetings not in any folder")
                         }
                     } else {
                         Button {
                             Task { await state.refreshT3Projects() }
                             folderSheet = .create(assignToMeetingID: nil)
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "folder.badge.plus")
-                                    .font(.system(size: 10.5))
-                                Text("New Folder")
-                            }
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Theme.inkSecondary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(Theme.elevatedMuted.opacity(0.7)))
-                            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+                            Image(systemName: "folder.badge.plus")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Theme.inkSecondary)
+                                .frame(width: 26, height: 22)
+                                .background(Capsule().fill(Theme.elevatedMuted.opacity(0.75)))
+                                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                         .fixedSize()
-                        .help("Group meetings by project or topic and map each folder to a T3 Code project")
+                        .help("New folder")
                     }
                 }
-            }
-
-            if state.unfiledDoneCount > 0 {
-                Button {
-                    state.showAutoCategorizeSheet = true
-                } label: {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Theme.vermilion)
-                        if state.folders.isEmpty {
-                            Text("Auto-Sort")
-                        }
-                    }
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Theme.inkSecondary)
-                    .padding(.horizontal, state.folders.isEmpty ? 8.5 : 0)
-                    .frame(minWidth: 22, minHeight: 22)
-                    .background(Theme.elevatedMuted, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .help("Auto-categorize unfiled meetings into recommended folders")
             }
 
             if !state.folders.isEmpty {
@@ -667,6 +690,10 @@ struct MeetingListView: View {
 
     @ViewBuilder
     private func meetingContextMenu(_ m: Meeting) -> some View {
+        Button("Rename…") {
+            state.startRenaming(m)
+        }
+
         Menu("Move to Folder") {
             ForEach(state.folders) { folder in
                 Button {
@@ -687,16 +714,82 @@ struct MeetingListView: View {
             }
             Divider()
             Button("New Folder…") {
+                Task { await state.refreshT3Projects() }
                 folderSheet = .create(assignToMeetingID: m.id)
             }
         }
+
+        if m.folderId == nil && !state.folders.isEmpty && !m.isProcessing {
+            Button("Suggest Folder") {
+                state.recommendFolderNow(m)
+            }
+        }
+
+        Divider()
+
         if m.summaryMd != nil || m.status == "done" {
-            Divider()
             Button("Send to T3 Code (\(state.t3ProjectLabel(for: m)))") {
                 state.sendToT3Code(m)
             }
             .disabled(state.sendingToT3MeetingID != nil)
         }
+
+        let pushTargets = (state.integrations?.outputs ?? []).filter(\.configured)
+        if m.summaryMd != nil && !pushTargets.isEmpty {
+            Menu("Push to") {
+                ForEach(pushTargets) { integ in
+                    Button(integ.label) {
+                        state.push(m.id, target: integ.key)
+                    }
+                }
+            }
+        }
+
+        Menu("Copy") {
+            Button("Title") {
+                state.copyText(rowTitle(m), label: "Title")
+            }
+            if let summary = m.summaryMd, !summary.isEmpty {
+                Button("Summary") {
+                    state.copyText(summary, label: "Summary")
+                }
+                Button("Action Items") {
+                    state.copyMeetingSection(m, matching: "action item", label: "Action Items")
+                }
+                Button("Key Decisions") {
+                    state.copyMeetingSection(m, matching: "key decision", label: "Key Decisions")
+                }
+            }
+            if m.basePath != nil {
+                Divider()
+                Button("Transcript Path") {
+                    state.copyTranscriptPath(m)
+                }
+            }
+        }
+
+        Divider()
+
+        if !m.isProcessing {
+            Button("Re-summarize") {
+                state.reprocess(m.id, reuseTranscript: true)
+            }
+            Button("Re-transcribe & Summarize") {
+                state.reprocess(m.id, reuseTranscript: false)
+            }
+        }
+
+        Button("Reveal in Finder") {
+            state.revealInFinder(m)
+        }
+        .disabled(m.basePath == nil)
+
+        Divider()
+
+        Button("Delete…", role: .destructive) {
+            meetingToDelete = m
+        }
+        .disabled(m.isProcessing || m.status == "recording")
     }
 
     private var daemonBanner: some View {
@@ -1188,12 +1281,31 @@ struct MeetingDetailView: View {
                 }
             }
             .background(Theme.canvas)
+            .onAppear {
+                if state.pendingRenameMeetingID == m.id {
+                    state.pendingRenameMeetingID = nil
+                    titleDraft = m.displayTitle
+                    titleEditing = true
+                }
+            }
             .onChange(of: m.id) {
                 titleEditing = false
                 summaryEditing = false
                 notesEditing = false
                 transcriptQuery = ""
                 state.activeDetailTab = .summary
+                if state.pendingRenameMeetingID == m.id {
+                    state.pendingRenameMeetingID = nil
+                    titleDraft = m.displayTitle
+                    titleEditing = true
+                }
+            }
+            .onChange(of: state.pendingRenameMeetingID) { _, target in
+                if target == m.id {
+                    state.pendingRenameMeetingID = nil
+                    titleDraft = m.displayTitle
+                    titleEditing = true
+                }
             }
             .onChange(of: state.focusSearchNonce) {
                 if state.activeDetailTab == .transcript {
@@ -1287,6 +1399,7 @@ struct MeetingDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
+                    .help(tabHelp(for: item, turnCount: turnCount))
                 }
             }
             .padding(3)
@@ -1301,38 +1414,33 @@ struct MeetingDetailView: View {
             Button {
                 state.sendToT3Code(m)
             } label: {
-                HStack(spacing: 4.5) {
-                    if sendingThis {
-                        ProgressView().controlSize(.mini)
-                        Text("Sending…").lineLimit(1)
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.vermilion)
-                        Text("Send to T3").lineLimit(1)
-                    }
+                if sendingThis {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "sparkles")
                 }
-                .fixedSize()
             }
-            .buttonStyle(EditorialSecondaryButtonStyle())
+            .buttonStyle(EditorialIconButtonStyle(size: CGSize(width: 30, height: 26), tint: Theme.vermilion))
             .fixedSize()
             .disabled(!m.canSendToT3 || state.sendingToT3MeetingID != nil)
-            .help("Send transcript & action items to a new T3 Code thread (\(targetProjectLabel)) (⌘⇧T)")
+            .accessibilityLabel("Send to T3 Code")
+            .help(sendingThis ? "Starting T3 Code thread…"
+                              : "Send to T3 Code (\(targetProjectLabel)) · ⌘⇧T")
 
             Button {
                 copyActiveTab()
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11))
-                    Text(copiedFeedback ? "Copied" : "Copy").lineLimit(1)
-                }
-                .fixedSize()
+                Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
             }
-            .buttonStyle(EditorialSecondaryButtonStyle())
+            .buttonStyle(EditorialIconButtonStyle(
+                size: CGSize(width: 30, height: 26),
+                tint: copiedFeedback ? Theme.sage : nil
+            ))
             .fixedSize()
             .disabled(state.activeTabCopyPayload() == nil)
-            .help("Copy active tab (⌘⇧C or C)")
+            .accessibilityLabel("Copy")
+            .help(copiedFeedback ? "Copied \(state.activeDetailTab.rawValue)"
+                                 : "Copy \(state.activeDetailTab.rawValue) · ⌘⇧C")
 
             Menu {
                 Button("Send to T3 Code (\(targetProjectLabel))") {
@@ -1397,10 +1505,19 @@ struct MeetingDetailView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
+            .help("More meeting actions")
         }
         .padding(.horizontal, 20)
         .frame(height: 48)
         .background(Theme.canvas)
+    }
+
+    private func tabHelp(for tab: DetailTab, turnCount: Int) -> String {
+        switch tab {
+        case .summary: return "Meeting summary · ⌘1"
+        case .transcript: return turnCount > 0 ? "Full transcript (\(turnCount) turns) · ⌘2" : "Full transcript · ⌘2"
+        case .notes: return "Personal meeting notes · ⌘3"
+        }
     }
 
     // MARK: Header & inline sync strip
@@ -1432,6 +1549,21 @@ struct MeetingDetailView: View {
                     .onTapGesture(count: 2) {
                         titleDraft = m.displayTitle
                         titleEditing = true
+                    }
+                    .help("Double-click to rename")
+                    .contextMenu {
+                        Button("Rename…") {
+                            titleDraft = m.displayTitle
+                            titleEditing = true
+                        }
+                        Button("Copy Title") {
+                            state.copyText(rowTitle(m), label: "Title")
+                        }
+                        Divider()
+                        Button("Reveal in Finder") { state.revealInFinder(m) }
+                            .disabled(m.basePath == nil)
+                        Button("Copy Transcript Path") { state.copyTranscriptPath(m) }
+                            .disabled(m.basePath == nil)
                     }
             }
 
@@ -1499,34 +1631,41 @@ struct MeetingDetailView: View {
                 showNewFolderSheet = true
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: current != nil ? "folder.fill" : "folder")
-                    .font(.system(size: 10))
-                    .foregroundStyle(current != nil ? Theme.vermilion : Theme.inkTertiary)
-                Text(current?.name ?? "Folder")
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(Theme.inkTertiary)
+            Group {
+                if let current {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.vermilion)
+                        Text(current.name)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Theme.inkTertiary)
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Theme.vermilionSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.vermilion.opacity(0.28), lineWidth: 1))
+                } else {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.inkSecondary)
+                        .frame(width: 26, height: 22)
+                        .background(Theme.elevatedMuted, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+                }
             }
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(current != nil ? Theme.ink : Theme.inkSecondary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 3.5)
-            .background(current != nil ? Theme.vermilionSoft : Theme.elevatedMuted, in: Capsule())
-            .overlay(
-                Capsule().strokeBorder(
-                    current != nil ? Theme.vermilion.opacity(0.28) : Theme.hairline,
-                    lineWidth: 1
-                )
-            )
+            .fixedSize()
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .help(current.map { f in
-            "Folder: \(f.name) · T3 Code project: \(state.t3ProjectLabel(for: m))"
-        } ?? "Assign this meeting to a folder (sets its T3 Code project)")
+            "Folder: \(f.name) · T3 Code: \(state.t3ProjectLabel(for: m))"
+        } ?? "Assign to a folder")
     }
 
     // MARK: Summary tab
@@ -1539,7 +1678,11 @@ struct MeetingDetailView: View {
             StructuredMarkdownView(
                 text: summary,
                 onCopiedSection: { section in state.showToast("Copied \(section)") },
-                onUpdate: { updated in state.saveSummary(m.id, text: updated) }
+                onUpdate: { updated in state.saveSummary(m.id, text: updated) },
+                onEdit: {
+                    summaryDraft = summary
+                    summaryEditing = true
+                }
             )
             .frame(maxWidth: .infinity, alignment: .leading)
         } else if m.isProcessing {
@@ -1586,15 +1729,23 @@ struct MeetingDetailView: View {
                     .buttonStyle(EditorialPrimaryButtonStyle())
                 } else {
                     if !(m.userNotes ?? "").isEmpty {
-                        Button("Re-summarize with notes") { reprocess(m, reuseTranscript: true) }
-                            .buttonStyle(EditorialSecondaryButtonStyle())
-                            .disabled(m.isProcessing)
+                        Button {
+                            reprocess(m, reuseTranscript: true)
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(EditorialIconButtonStyle())
+                        .disabled(m.isProcessing)
+                        .help("Re-summarize with notes")
                     }
-                    Button((m.userNotes ?? "").isEmpty ? "Add notes" : "Edit") {
+                    Button {
                         notesDraft = m.userNotes ?? ""
                         notesEditing = true
+                    } label: {
+                        Image(systemName: (m.userNotes ?? "").isEmpty ? "plus" : "pencil")
                     }
-                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .buttonStyle(EditorialIconButtonStyle())
+                    .help((m.userNotes ?? "").isEmpty ? "Add notes · E" : "Edit notes · E")
                 }
             }
 
@@ -1607,7 +1758,7 @@ struct MeetingDetailView: View {
                         .frame(minHeight: 180)
                         .padding(14)
                         .editorialCard()
-                    Text("Tip: Click Re-summarize after saving to fold your notes into the meeting summary.")
+                    Text("Tip: Re-summarize after saving to fold your notes into the meeting summary.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.inkTertiary)
                 }
@@ -1616,6 +1767,21 @@ struct MeetingDetailView: View {
                     .padding(18)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .editorialCard()
+                    .contextMenu {
+                        Button("Edit Notes") {
+                            notesDraft = notes
+                            notesEditing = true
+                        }
+                        Button("Copy Notes") {
+                            state.copyText(notes, label: "My Notes")
+                        }
+                        if !m.isProcessing {
+                            Divider()
+                            Button("Re-summarize with Notes") {
+                                reprocess(m, reuseTranscript: true)
+                            }
+                        }
+                    }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("No personal notes were captured for this meeting.")
@@ -1693,6 +1859,21 @@ struct MeetingDetailView: View {
                         TranscriptTurnRow(speaker: line.speaker,
                                           text: line.text,
                                           showsSpeaker: newSpeaker)
+                            .contextMenu {
+                                Button("Copy Turn") {
+                                    let formatted = line.speaker.isEmpty ? line.text : "\(line.speaker): \(line.text)"
+                                    state.copyText(formatted, label: "Transcript Turn")
+                                }
+                                Button("Copy Full Transcript") {
+                                    state.copyText(t, label: "Transcript")
+                                }
+                                if m.basePath != nil {
+                                    Divider()
+                                    Button("Copy Transcript Path") {
+                                        state.copyTranscriptPath(m)
+                                    }
+                                }
+                            }
                     }
                 }
             }
@@ -1755,10 +1936,15 @@ struct MeetingDetailView: View {
                 }
             }
             Spacer(minLength: 8)
-            Button("Move to \(suggested.name)") {
+            Button {
                 state.setMeetingFolder(m.id, folderID: suggested.id)
+            } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .bold))
             }
             .buttonStyle(EditorialPrimaryButtonStyle())
+            .accessibilityLabel("Move to \(suggested.name)")
+            .help("Move to \(suggested.name)")
             Button {
                 state.dismissSuggestedFolder(m)
             } label: {
@@ -1884,22 +2070,18 @@ struct SyncInlineStrip: View {
                         .disabled(!integ.configured)
                     }
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "plus").font(.system(size: 10, weight: .semibold))
-                        Text("Push").lineLimit(1)
-                    }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Theme.inkSecondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-                    .background(Theme.elevatedMuted, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
-                    .fixedSize()
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Theme.inkSecondary)
+                        .frame(width: 26, height: 22)
+                        .background(Theme.elevatedMuted, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+                        .fixedSize()
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("Send this meeting to another destination")
+                .help("Push to Notion, Google Drive, or Markdown")
             }
         }
     }
@@ -1910,33 +2092,32 @@ struct SyncInlineStrip: View {
             Button {
                 state.openT3CodeURL(urlStr)
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "sparkles").font(.system(size: 9.5, weight: .semibold))
-                    Text("T3 Code").lineLimit(1)
-                    Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
+                HStack(spacing: 3) {
+                    Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold))
+                    Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .semibold))
                 }
-                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(Theme.sage)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3.5)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
                 .background(Theme.sageSoft, in: Capsule())
                 .fixedSize()
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .help("Open linked thread in T3 Code (\(row.detail ?? ""))")
-        } else {
-            HStack(spacing: 4) {
-                Image(systemName: "sparkles").font(.system(size: 9.5, weight: .semibold))
-                Text("T3 Code").lineLimit(1)
+            .accessibilityLabel("Open thread in T3 Code")
+            .help("Open thread in T3 Code")
+            .contextMenu {
+                Button("Open in T3 Code") { state.openT3CodeURL(urlStr) }
+                Button("Copy Thread Link") { state.copyText(urlStr, label: "T3 Code Link") }
             }
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(Theme.sage)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 3.5)
-            .background(Theme.sageSoft, in: Capsule())
-            .fixedSize()
-            .help("Sent to T3 Code")
+        } else {
+            Image(systemName: "sparkles")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.sage)
+                .frame(width: 24, height: 22)
+                .background(Theme.sageSoft, in: Capsule())
+                .fixedSize()
+                .help("Sent to T3 Code")
         }
     }
 
@@ -1945,50 +2126,65 @@ struct SyncInlineStrip: View {
         let isOK = row.status == "ok"
         if isOK, let urlStr = row.url, urlStr.hasPrefix("http"), let url = URL(string: urlStr) {
             Link(destination: url) {
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
-                    Text(shortName(integ)).lineLimit(1)
-                    Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
+                HStack(spacing: 3) {
+                    Image(systemName: iconName(for: integ.key)).font(.system(size: 10, weight: .medium))
+                    Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .semibold))
                 }
-                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(Theme.sage)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3.5)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
                 .background(Theme.sageSoft, in: Capsule())
                 .fixedSize()
             }
             .fixedSize()
+            .accessibilityLabel("Open in \(integ.label)")
             .help("Open in \(integ.label)")
-        } else if isOK {
-            HStack(spacing: 4) {
-                Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
-                Text(shortName(integ)).lineLimit(1)
+            .contextMenu {
+                Button("Open in \(integ.label)") { NSWorkspace.shared.open(url) }
+                Button("Copy Link") { state.copyText(urlStr, label: "\(shortName(integ)) Link") }
+                if integ.configured {
+                    Divider()
+                    Button("Re-push to \(shortName(integ))") { state.push(meeting.id, target: integ.key) }
+                }
             }
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(Theme.sage)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 3.5)
-            .background(Theme.sageSoft, in: Capsule())
-            .fixedSize()
-            .help("Saved to \(integ.label)")
+        } else if isOK {
+            Image(systemName: iconName(for: integ.key))
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Theme.sage)
+                .frame(width: 24, height: 22)
+                .background(Theme.sageSoft, in: Capsule())
+                .fixedSize()
+                .accessibilityLabel("Saved to \(integ.label)")
+                .help("Saved to \(integ.label)")
+                .contextMenu {
+                    if let path = row.url, !path.isEmpty {
+                        Button("Copy Path") { state.copyText(path, label: "\(shortName(integ)) Path") }
+                    }
+                    if integ.configured {
+                        Button("Re-save to \(shortName(integ))") { state.push(meeting.id, target: integ.key) }
+                    }
+                }
         } else {
             Button {
                 state.push(meeting.id, target: integ.key)
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.circle.fill").font(.system(size: 10))
-                    Text("Retry \(shortName(integ))").lineLimit(1)
+                HStack(spacing: 3) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9.5))
+                    Image(systemName: iconName(for: integ.key)).font(.system(size: 10, weight: .medium))
                 }
-                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(Theme.amber)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3.5)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
                 .background(Theme.amberSoft, in: Capsule())
                 .fixedSize()
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .help(row.detail ?? "Push failed — click to retry")
+            .accessibilityLabel("Retry \(integ.label)")
+            .help("Retry \(shortName(integ)) — \(row.detail ?? "push failed")")
+            .contextMenu {
+                Button("Retry \(shortName(integ))") { state.push(meeting.id, target: integ.key) }
+            }
         }
     }
 
@@ -2039,6 +2235,7 @@ struct StructuredMarkdownView: View {
     let text: String
     var onCopiedSection: ((String) -> Void)? = nil
     var onUpdate: ((String) -> Void)? = nil
+    var onEdit: (() -> Void)? = nil
 
     private var blocks: [MDBlock] {
         let lines = text.components(separatedBy: "\n")
@@ -2114,6 +2311,18 @@ struct StructuredMarkdownView: View {
                     }
                     .padding(.top, level == 1 ? 10 : 8)
                     .padding(.bottom, 1)
+                    .contextMenu {
+                        if let sectionBody, !sectionBody.isEmpty {
+                            Button("Copy \(content)") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(sectionBody, forType: .string)
+                                onCopiedSection?(content)
+                            }
+                        }
+                        if let onEdit {
+                            Button("Edit Summary") { onEdit() }
+                        }
+                    }
 
                 case .callout(_, let content):
                     HStack(spacing: 0) {
@@ -2193,6 +2402,22 @@ struct StructuredMarkdownView: View {
                             .textSelection(.enabled)
                     }
                     .padding(.vertical, 1)
+                    .contextMenu {
+                        if onUpdate != nil {
+                            Button(checked ? "Mark Incomplete" : "Mark Complete") {
+                                toggleCheckbox(at: lineIndex, currentlyChecked: checked)
+                            }
+                        }
+                        Button("Copy Action Item") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(content, forType: .string)
+                            onCopiedSection?("Action Item")
+                        }
+                        if let onEdit {
+                            Divider()
+                            Button("Edit Summary") { onEdit() }
+                        }
+                    }
 
                 case .divider:
                     Divider()

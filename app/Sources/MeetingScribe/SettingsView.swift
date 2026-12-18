@@ -902,26 +902,26 @@ private struct IntegrationsSettings: View {
                     state.showAutoCategorizeSheet = true
                     state.openMainWindow?()
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Theme.vermilion)
-                        Text("Auto-Sort")
-                    }
+                    Image(systemName: "sparkles")
                 }
-                .buttonStyle(EditorialSecondaryButtonStyle())
+                .buttonStyle(EditorialIconButtonStyle(tint: Theme.vermilion))
                 .disabled(state.unfiledDoneCount == 0)
                 .settingsCapsuleFocus(focusedItem == .t3AutoCategorize)
                 .id(DestinationFocusItem.t3AutoCategorize)
-                .help("Auto-categorize unfiled meetings into recommended folders")
+                .accessibilityLabel("Auto-Categorize Unfiled Meetings")
+                .help("Auto-categorize unfiled meetings into folders")
 
-                Button("+ New Folder") {
+                Button {
                     Task { await state.refreshT3Projects() }
                     t3FolderSheet = .create
+                } label: {
+                    Image(systemName: "folder.badge.plus")
                 }
-                .buttonStyle(EditorialSecondaryButtonStyle())
+                .buttonStyle(EditorialIconButtonStyle())
                 .settingsCapsuleFocus(focusedItem == .t3NewFolder)
                 .id(DestinationFocusItem.t3NewFolder)
+                .accessibilityLabel("New Folder")
+                .help("Create a new folder")
             }
 
             Divider().overlay(Theme.hairline)
@@ -941,10 +941,16 @@ private struct IntegrationsSettings: View {
                 }
                 Spacer()
                 if !isDefaultScratchProject(t3DefaultProject) {
-                    Button("Reset") { resetT3DefaultProject() }
-                        .buttonStyle(EditorialSecondaryButtonStyle())
-                        .settingsCapsuleFocus(focusedItem == .t3DefaultProjectReset)
-                        .id(DestinationFocusItem.t3DefaultProjectReset)
+                    Button {
+                        resetT3DefaultProject()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .buttonStyle(EditorialIconButtonStyle())
+                    .settingsCapsuleFocus(focusedItem == .t3DefaultProjectReset)
+                    .id(DestinationFocusItem.t3DefaultProjectReset)
+                    .accessibilityLabel("Reset Default Project")
+                    .help("Reset to Scratch (No project)")
                 }
                 if !state.t3Projects.isEmpty {
                     Menu {
@@ -965,28 +971,29 @@ private struct IntegrationsSettings: View {
                         Divider()
                         Button("Choose Folder…") { chooseT3DefaultProject() }
                     } label: {
-                        HStack(spacing: 4) {
-                            Text("Choose")
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Theme.ink)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5.5)
-                        .background(Theme.elevated, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Theme.hairlineStrong, lineWidth: 1))
+                        Image(systemName: "folder")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Theme.inkSecondary)
+                            .frame(width: 28, height: 26)
+                            .background(Theme.elevated, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.hairlineStrong, lineWidth: 1))
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .settingsCapsuleFocus(focusedItem == .t3DefaultProjectChoose)
                     .id(DestinationFocusItem.t3DefaultProjectChoose)
+                    .help("Choose default T3 Code project")
                 } else {
-                    Button("Choose…") { chooseT3DefaultProject() }
-                        .buttonStyle(EditorialSecondaryButtonStyle())
-                        .settingsCapsuleFocus(focusedItem == .t3DefaultProjectChoose)
-                        .id(DestinationFocusItem.t3DefaultProjectChoose)
+                    Button {
+                        chooseT3DefaultProject()
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(EditorialIconButtonStyle())
+                    .settingsCapsuleFocus(focusedItem == .t3DefaultProjectChoose)
+                    .id(DestinationFocusItem.t3DefaultProjectChoose)
+                    .help("Choose default T3 Code project folder")
                 }
             }
 
@@ -1028,10 +1035,19 @@ private struct IntegrationsSettings: View {
                                         .truncationMode(.middle)
                                 }
                                 Spacer()
-                                Button("Edit") { t3FolderSheet = .edit(folder) }
-                                    .buttonStyle(EditorialSecondaryButtonStyle())
-                                    .settingsCapsuleFocus(focusedItem == .t3FolderEdit(folder.id))
-                                    .id(DestinationFocusItem.t3FolderEdit(folder.id))
+                                Button {
+                                    Task { await state.refreshT3Projects() }
+                                    t3FolderSheet = .edit(folder)
+                                } label: {
+                                    Image(systemName: "pencil")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Theme.inkSecondary)
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.plain)
+                                .settingsRowFocus(focusedItem == .t3FolderEdit(folder.id), cornerRadius: 6)
+                                .help("Edit folder")
+                                .id(DestinationFocusItem.t3FolderEdit(folder.id))
                                 Button {
                                     folderToDelete = folder
                                 } label: {
@@ -1046,6 +1062,14 @@ private struct IntegrationsSettings: View {
                                 .id(DestinationFocusItem.t3FolderDelete(folder.id))
                             }
                             .padding(.vertical, 5)
+                            .contextMenu {
+                                Button("Edit Folder…") {
+                                    Task { await state.refreshT3Projects() }
+                                    t3FolderSheet = .edit(folder)
+                                }
+                                Divider()
+                                Button("Delete Folder…", role: .destructive) { folderToDelete = folder }
+                            }
                         }
                     }
                 }
@@ -1087,14 +1111,21 @@ private struct IntegrationsSettings: View {
                     )
                 }
                 Spacer()
-                Button(state.scanningRecommendations ? "Syncing…" : "Sync & Rescan") {
+                Button {
                     syncAllCalendars()
+                } label: {
+                    if state.scanningRecommendations {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
                 }
-                .buttonStyle(EditorialSecondaryButtonStyle())
+                .buttonStyle(EditorialIconButtonStyle())
                 .disabled(state.scanningRecommendations || activeCount == 0)
                 .settingsCapsuleFocus(focusedItem == .calSyncAll)
                 .id(DestinationFocusItem.calSyncAll)
-                .help("Match recent meetings to calendar events and refresh folder suggestions")
+                .accessibilityLabel("Sync Calendars")
+                .help("Sync calendars and refresh folder suggestions")
             }
 
             Text("Calendar titles and regular attendees help Meeting Scribe recommend the right folder for each recording.")
@@ -1152,17 +1183,21 @@ private struct IntegrationsSettings: View {
                 }
                 Spacer()
                 if state.calendarAuthorized {
-                    Text("Connected")
-                        .font(.system(size: 11, weight: .medium))
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13))
                         .foregroundStyle(Theme.sage)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Theme.sageSoft, in: Capsule())
+                        .help("Apple Calendar connected")
                 } else {
-                    Button("Connect") { state.connectCalendar() }
-                        .buttonStyle(EditorialSecondaryButtonStyle())
-                        .settingsCapsuleFocus(focusedItem == .calAppleConnect)
-                        .id(DestinationFocusItem.calAppleConnect)
+                    Button {
+                        state.connectCalendar()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(EditorialIconButtonStyle())
+                    .settingsCapsuleFocus(focusedItem == .calAppleConnect)
+                    .id(DestinationFocusItem.calAppleConnect)
+                    .accessibilityLabel("Connect Apple Calendar")
+                    .help("Connect Apple Calendar")
                 }
             }
 
@@ -1182,13 +1217,21 @@ private struct IntegrationsSettings: View {
                             .foregroundStyle(google?.accounts.isEmpty == false ? Theme.sage : Theme.inkTertiary)
                     }
                     Spacer()
-                    Button(googleCalConnecting ? "Waiting for browser…" : "+ Add Account") {
+                    Button {
                         connectGoogleCalendar()
+                    } label: {
+                        if googleCalConnecting {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "plus")
+                        }
                     }
-                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .buttonStyle(EditorialIconButtonStyle())
                     .disabled(googleCalConnecting || google?.clientConfigured == false)
                     .settingsCapsuleFocus(focusedItem == .calGoogleAdd)
                     .id(DestinationFocusItem.calGoogleAdd)
+                    .accessibilityLabel("Add Google Calendar Account")
+                    .help(googleCalConnecting ? "Waiting for browser sign-in…" : "Add Google Calendar account")
                 }
 
                 if let accounts = google?.accounts, !accounts.isEmpty {
@@ -1218,13 +1261,24 @@ private struct IntegrationsSettings: View {
                             .foregroundStyle(ms?.accounts.isEmpty == false ? Theme.sage : Theme.inkTertiary)
                     }
                     Spacer()
-                    Button(microsoftCalConnecting ? "Waiting for browser…" : "+ Add Account") {
+                    Button {
                         connectMicrosoftCalendar()
+                    } label: {
+                        if microsoftCalConnecting {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "plus")
+                        }
                     }
-                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .buttonStyle(EditorialIconButtonStyle())
                     .disabled(microsoftCalConnecting || ms?.clientConfigured != true)
                     .settingsCapsuleFocus(focusedItem == .calMicrosoftAdd)
                     .id(DestinationFocusItem.calMicrosoftAdd)
+                    .accessibilityLabel("Add Microsoft Outlook Account")
+                    .help(microsoftCalConnecting ? "Waiting for browser sign-in…"
+                                                 : (ms?.clientConfigured == true
+                                                    ? "Add Microsoft Outlook account"
+                                                    : "Add a Microsoft Client ID below first"))
                 }
 
                 if let accounts = ms?.accounts, !accounts.isEmpty {
@@ -1277,14 +1331,28 @@ private struct IntegrationsSettings: View {
                 .foregroundStyle(Theme.ink)
                 .lineLimit(1)
             Spacer()
-            Button("Remove") { onRemove() }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Theme.inkSecondary)
+            Button {
+                onRemove()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.inkTertiary)
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .help("Remove \(email)")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(Theme.elevatedMuted, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .contextMenu {
+            Button("Copy Email") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(email, forType: .string)
+            }
+            Divider()
+            Button("Remove Account", role: .destructive) { onRemove() }
+        }
     }
 
     // MARK: Notion card
@@ -1466,19 +1534,16 @@ private struct IntegrationsSettings: View {
                 } else if !gdriveFolder.isEmpty,
                           let url = URL(string: "https://drive.google.com/drive/folders/\(gdriveFolder)") {
                     Link(destination: url) {
-                        HStack(spacing: 4) {
-                            Text("Open Folder")
-                            Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold))
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Theme.ink)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5.5)
-                        .background(Theme.elevatedMuted, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Theme.hairlineStrong, lineWidth: 1))
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.inkSecondary)
+                            .frame(width: 28, height: 26)
+                            .background(Theme.elevatedMuted, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.hairlineStrong, lineWidth: 1))
                     }
                     .settingsCapsuleFocus(focusedItem == .googlePrimaryAction)
                     .id(DestinationFocusItem.googlePrimaryAction)
+                    .help("Open Meeting Scribe folder in Google Drive")
                 }
             }
 
@@ -2204,17 +2269,16 @@ private struct HealthSettings: View {
                     Button {
                         Task { await runChecks() }
                     } label: {
-                        HStack(spacing: 5) {
-                            if refreshing {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Image(systemName: "arrow.clockwise").font(.system(size: 11))
-                            }
-                            Text("Re-check")
+                        if refreshing {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
                         }
                     }
-                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .buttonStyle(EditorialIconButtonStyle())
                     .disabled(refreshing)
+                    .accessibilityLabel("Re-check System Health")
+                    .help("Re-run system health checks · R")
                 }
             }
             .settingsCapsuleFocus(focusedItem == .primaryAction)
@@ -2275,6 +2339,11 @@ private struct HealthSettings: View {
         .padding(.horizontal, -8)
         .contentShape(Rectangle())
         .onTapGesture { focusedItem = focusItem }
+        .contextMenu {
+            Button("Copy Diagnostic Detail") {
+                copyHealthDetail(title, detail: detail)
+            }
+        }
         .id(focusItem)
     }
 
