@@ -241,6 +241,29 @@ class Config:
         return expand(self.get("google", "token_path",
                                default="~/.config/meeting-scribe/google_token.json"))
 
+    # --- calendars ----------------------------------------------------------
+    @property
+    def calendars_storage_dir(self) -> Path:
+        return expand(self.get("calendars", "storage_dir",
+                               default="~/.config/meeting-scribe/calendars"))
+
+    @property
+    def spark_calendar_enabled(self) -> bool:
+        return bool(self.get("calendars", "spark", "enabled", default=True))
+
+    @property
+    def spark_calendar_db_path(self) -> Path | None:
+        return expand(self.get("calendars", "spark", "db_path", default=""))
+
+    @property
+    def microsoft_client_id(self) -> str:
+        val = os.environ.get("MICROSOFT_CLIENT_ID") or self.get("calendars", "microsoft", "client_id", default="") or ""
+        return val.strip()
+
+    @property
+    def microsoft_tenant(self) -> str:
+        return (self.get("calendars", "microsoft", "tenant", default="common") or "common").strip()
+
     # --- t3code -------------------------------------------------------------
     @property
     def t3code_cli(self) -> str:

@@ -64,6 +64,17 @@
     "client_secret": "",
     "token_path": "~/.config/meeting-scribe/google_token.json"
   },
+  "calendars": {
+    "storage_dir": "~/.config/meeting-scribe/calendars",
+    "spark": {
+      "enabled": true,
+      "db_path": ""
+    },
+    "microsoft": {
+      "client_id": "",
+      "tenant": "common"
+    }
+  },
   "t3code": {
     "cli": "~/.t3/bin/t3",
     "default_project": "~/.t3/scratch",

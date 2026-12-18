@@ -311,11 +311,18 @@ private enum DestinationFocusItem: Hashable {
     case googleUseSharedClient
     case t3DefaultProjectChoose
     case t3DefaultProjectReset
-    case t3CalendarAction
     case t3AutoCategorize
     case t3NewFolder
     case t3FolderEdit(String)
     case t3FolderDelete(String)
+    case calSyncAll
+    case calSparkToggle
+    case calAppleConnect
+    case calGoogleAdd
+    case calMicrosoftAdd
+    case calMicrosoftAdvanced
+    case calMicrosoftClientID
+    case calMicrosoftSave
 }
 
 private enum DestinationTextField: Hashable {
@@ -325,6 +332,7 @@ private enum DestinationTextField: Hashable {
     case gdocsFolder
     case googleClientID
     case googleClientSecret
+    case microsoftClientID
 
     var focusItem: DestinationFocusItem {
         switch self {
@@ -334,6 +342,7 @@ private enum DestinationTextField: Hashable {
         case .gdocsFolder: return .gdocsFolder
         case .googleClientID: return .googleClientID
         case .googleClientSecret: return .googleClientSecret
+        case .microsoftClientID: return .calMicrosoftClientID
         }
     }
 }
@@ -369,6 +378,10 @@ private struct IntegrationsSettings: View {
     @State private var loadingDatabases = false
     @State private var showNotionAdvanced = false
     @State private var showGoogleAdvanced = false
+    @State private var showMicrosoftAdvanced = false
+    @State private var microsoftClientID = ""
+    @State private var googleCalConnecting = false
+    @State private var microsoftCalConnecting = false
     @State private var t3DefaultProject = "~/.t3/scratch"
     @State private var t3FolderSheet: T3FolderSheetMode?
     @State private var folderToDelete: MeetingFolder?
@@ -390,10 +403,23 @@ private struct IntegrationsSettings: View {
             items.append(.t3DefaultProjectReset)
         }
         items.append(.t3DefaultProjectChoose)
-        items.append(.t3CalendarAction)
         for folder in state.folders {
             items.append(.t3FolderEdit(folder.id))
             items.append(.t3FolderDelete(folder.id))
+        }
+
+        items.append(.calSyncAll)
+        if state.calendars?.spark.detected == true {
+            items.append(.calSparkToggle)
+        }
+        if !state.calendarAuthorized {
+            items.append(.calAppleConnect)
+        }
+        items.append(.calGoogleAdd)
+        items.append(.calMicrosoftAdd)
+        items.append(.calMicrosoftAdvanced)
+        if showMicrosoftAdvanced {
+            items.append(contentsOf: [.calMicrosoftClientID, .calMicrosoftSave])
         }
 
         let notion = state.integrations?.notion
@@ -439,6 +465,7 @@ private struct IntegrationsSettings: View {
                     VStack(alignment: .leading, spacing: 16) {
                         autoSaveCard
                         t3CodeCard
+                        calendarsCard
                         notionCard
                         googleCard
                     }
@@ -483,7 +510,26 @@ private struct IntegrationsSettings: View {
             await state.refreshIntegrations()
             await state.refreshFolders()
             await state.refreshT3Projects()
+            await state.refreshCalendars()
             await loadSavedFields()
+        }
+        .onChange(of: state.calendarsChanges) {
+            if googleCalConnecting, let g = state.calendars?.google, !g.connecting {
+                googleCalConnecting = false
+                if let err = g.error, !err.isEmpty {
+                    showToast("Google Calendar failed: \(err)", isError: true)
+                } else {
+                    showToast("Google Calendar connected.")
+                }
+            }
+            if microsoftCalConnecting, let ms = state.calendars?.microsoft, !ms.connecting {
+                microsoftCalConnecting = false
+                if let err = ms.error, !err.isEmpty {
+                    showToast("Microsoft Calendar failed: \(err)", isError: true)
+                } else {
+                    showToast("Microsoft Outlook Calendar connected.")
+                }
+            }
         }
         .sheet(item: $t3FolderSheet) { mode in
             switch mode {
@@ -590,6 +636,7 @@ private struct IntegrationsSettings: View {
         case .gdocsFolder: return .gdocsFolder
         case .googleClientID: return .googleClientID
         case .googleClientSecret: return .googleClientSecret
+        case .calMicrosoftClientID: return .microsoftClientID
         default: return nil
         }
     }
@@ -641,7 +688,7 @@ private struct IntegrationsSettings: View {
         case .notionAdvancedToggle:
             withAnimation(.easeOut(duration: 0.16)) { showNotionAdvanced.toggle() }
 
-        case .notionToken, .notionDB, .gdriveFolder, .gdocsFolder, .googleClientID, .googleClientSecret:
+        case .notionToken, .notionDB, .gdriveFolder, .gdocsFolder, .googleClientID, .googleClientSecret, .calMicrosoftClientID:
             textFieldFocus = textField(for: item)
 
         case .notionSaveManual:
@@ -688,16 +735,6 @@ private struct IntegrationsSettings: View {
         case .t3DefaultProjectReset:
             resetT3DefaultProject()
 
-        case .t3CalendarAction:
-            if state.calendarAuthorized {
-                Task {
-                    await state.scanUnfiledRecommendations()
-                    showToast("Scanned unfiled meetings.")
-                }
-            } else {
-                state.connectCalendar()
-            }
-
         case .t3AutoCategorize:
             state.showAutoCategorizeSheet = true
             state.openMainWindow?()
@@ -715,6 +752,28 @@ private struct IntegrationsSettings: View {
             if let f = state.folders.first(where: { $0.id == id }) {
                 folderToDelete = f
             }
+
+        case .calSyncAll:
+            syncAllCalendars()
+
+        case .calSparkToggle:
+            let cur = state.calendars?.spark.enabled ?? true
+            setSparkCalendar(enabled: !cur)
+
+        case .calAppleConnect:
+            state.connectCalendar()
+
+        case .calGoogleAdd:
+            connectGoogleCalendar()
+
+        case .calMicrosoftAdd:
+            connectMicrosoftCalendar()
+
+        case .calMicrosoftAdvanced:
+            withAnimation(.easeOut(duration: 0.16)) { showMicrosoftAdvanced.toggle() }
+
+        case .calMicrosoftSave:
+            saveMicrosoftClientID()
         }
     }
 
@@ -747,6 +806,12 @@ private struct IntegrationsSettings: View {
 
         case .googleAdvancedToggle:
             withAnimation(.easeOut(duration: 0.16)) { showGoogleAdvanced = delta > 0 }
+
+        case .calMicrosoftAdvanced:
+            withAnimation(.easeOut(duration: 0.16)) { showMicrosoftAdvanced = delta > 0 }
+
+        case .calSparkToggle:
+            setSparkCalendar(enabled: delta > 0)
 
         case .notionDatabase:
             cycleNotionDatabase(delta: delta)
@@ -927,41 +992,6 @@ private struct IntegrationsSettings: View {
 
             Divider().overlay(Theme.hairline)
 
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Calendar matching")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Theme.ink)
-                    Text(state.calendarAuthorized
-                         ? "Connected to Apple Calendar — uses attendees & titles for folder suggestions."
-                         : "Optional — reads Apple Calendar attendees & titles to recommend folders.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.inkSecondary)
-                }
-                Spacer()
-                if state.calendarAuthorized {
-                    Button(state.scanningRecommendations ? "Scanning…" : "Scan Unfiled") {
-                        Task {
-                            await state.scanUnfiledRecommendations()
-                            showToast("Scanned unfiled meetings.")
-                        }
-                    }
-                    .buttonStyle(EditorialSecondaryButtonStyle())
-                    .disabled(state.scanningRecommendations)
-                    .settingsCapsuleFocus(focusedItem == .t3CalendarAction)
-                    .id(DestinationFocusItem.t3CalendarAction)
-                } else {
-                    Button("Connect Calendar") {
-                        state.connectCalendar()
-                    }
-                    .buttonStyle(EditorialSecondaryButtonStyle())
-                    .settingsCapsuleFocus(focusedItem == .t3CalendarAction)
-                    .id(DestinationFocusItem.t3CalendarAction)
-                }
-            }
-
-            Divider().overlay(Theme.hairline)
-
             VStack(alignment: .leading, spacing: 6) {
                 Text("Meeting folders")
                     .font(.system(size: 12, weight: .semibold))
@@ -1023,6 +1053,238 @@ private struct IntegrationsSettings: View {
         }
         .padding(16)
         .editorialCard()
+    }
+
+    // MARK: Calendars card
+
+    private var activeCalendarSourcesCount: Int {
+        var n = 0
+        if let s = state.calendars?.spark, s.detected && s.enabled { n += 1 }
+        if state.calendarAuthorized { n += 1 }
+        n += state.calendars?.google.accounts.count ?? 0
+        n += state.calendars?.microsoft.accounts.count ?? 0
+        return n
+    }
+
+    private var calendarsCard: some View {
+        let spark = state.calendars?.spark
+        let google = state.calendars?.google
+        let ms = state.calendars?.microsoft
+        let activeCount = activeCalendarSourcesCount
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                serviceIcon(for: "calendars")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Calendars")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                    statusBadge(
+                        activeCount > 0
+                            ? "\(activeCount) \(activeCount == 1 ? "source" : "sources") active"
+                            : "No calendars connected",
+                        ok: activeCount > 0
+                    )
+                }
+                Spacer()
+                Button(state.scanningRecommendations ? "Syncing…" : "Sync & Rescan") {
+                    syncAllCalendars()
+                }
+                .buttonStyle(EditorialSecondaryButtonStyle())
+                .disabled(state.scanningRecommendations || activeCount == 0)
+                .settingsCapsuleFocus(focusedItem == .calSyncAll)
+                .id(DestinationFocusItem.calSyncAll)
+                .help("Match recent meetings to calendar events and refresh folder suggestions")
+            }
+
+            Text("Calendar titles and regular attendees help Meeting Scribe recommend the right folder for each recording.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.inkSecondary)
+
+            Divider().overlay(Theme.hairline)
+
+            // 1. Spark Desktop (local read-only cache)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Spark Desktop")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                    if let spark, spark.detected {
+                        Text("\(spark.calendarCount) calendars across \(spark.accountCount) \(spark.accountCount == 1 ? "account" : "accounts") · local read-only")
+                            .font(.system(size: 11))
+                            .foregroundStyle(spark.enabled ? Theme.sage : Theme.inkTertiary)
+                    } else {
+                        Text("Not detected on this Mac")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.inkTertiary)
+                    }
+                }
+                Spacer()
+                if let spark, spark.detected {
+                    Toggle("", isOn: Binding(
+                        get: { spark.enabled },
+                        set: { setSparkCalendar(enabled: $0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .settingsRowFocus(focusedItem == .calSparkToggle)
+            .padding(.horizontal, -8)
+            .id(DestinationFocusItem.calSparkToggle)
+
+            Divider().overlay(Theme.hairline)
+
+            // 2. Apple Calendar (EventKit — reads all macOS Internet Accounts)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Apple Calendar")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                    Text(state.calendarAuthorized
+                         ? "Connected · reads iCloud, Google, Exchange & CalDAV accounts in macOS"
+                         : "Reads calendars synced in macOS System Settings")
+                        .font(.system(size: 11))
+                        .foregroundStyle(state.calendarAuthorized ? Theme.sage : Theme.inkTertiary)
+                }
+                Spacer()
+                if state.calendarAuthorized {
+                    Text("Connected")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.sage)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Theme.sageSoft, in: Capsule())
+                } else {
+                    Button("Connect") { state.connectCalendar() }
+                        .buttonStyle(EditorialSecondaryButtonStyle())
+                        .settingsCapsuleFocus(focusedItem == .calAppleConnect)
+                        .id(DestinationFocusItem.calAppleConnect)
+                }
+            }
+
+            Divider().overlay(Theme.hairline)
+
+            // 3. Google Calendar (multi-account OAuth)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Google Calendar")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Theme.ink)
+                        Text(google?.accounts.isEmpty == false
+                             ? "Connected · read-only calendar access"
+                             : "Sign in with one or more Google accounts")
+                            .font(.system(size: 11))
+                            .foregroundStyle(google?.accounts.isEmpty == false ? Theme.sage : Theme.inkTertiary)
+                    }
+                    Spacer()
+                    Button(googleCalConnecting ? "Waiting for browser…" : "+ Add Account") {
+                        connectGoogleCalendar()
+                    }
+                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .disabled(googleCalConnecting || google?.clientConfigured == false)
+                    .settingsCapsuleFocus(focusedItem == .calGoogleAdd)
+                    .id(DestinationFocusItem.calGoogleAdd)
+                }
+
+                if let accounts = google?.accounts, !accounts.isEmpty {
+                    ForEach(accounts) { acc in
+                        calendarAccountRow(acc.email) {
+                            disconnectGoogleCalendar(acc.id)
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(Theme.hairline)
+
+            // 4. Microsoft Outlook / Microsoft 365 (PKCE OAuth + Graph API)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Microsoft Outlook / 365")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Theme.ink)
+                        Text(ms?.accounts.isEmpty == false
+                             ? "Connected · read-only Outlook / 365 calendars"
+                             : (ms?.clientConfigured == true
+                                ? "Sign in with a Microsoft 365 or Outlook.com account"
+                                : "Add a Microsoft Azure App Client ID below to connect"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(ms?.accounts.isEmpty == false ? Theme.sage : Theme.inkTertiary)
+                    }
+                    Spacer()
+                    Button(microsoftCalConnecting ? "Waiting for browser…" : "+ Add Account") {
+                        connectMicrosoftCalendar()
+                    }
+                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .disabled(microsoftCalConnecting || ms?.clientConfigured != true)
+                    .settingsCapsuleFocus(focusedItem == .calMicrosoftAdd)
+                    .id(DestinationFocusItem.calMicrosoftAdd)
+                }
+
+                if let accounts = ms?.accounts, !accounts.isEmpty {
+                    ForEach(accounts) { acc in
+                        calendarAccountRow(acc.email) {
+                            disconnectMicrosoftCalendar(acc.id)
+                        }
+                    }
+                }
+
+                advancedDisclosure(
+                    "Microsoft OAuth app settings",
+                    isExpanded: $showMicrosoftAdvanced,
+                    focusItem: .calMicrosoftAdvanced
+                ) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        editorialField("Azure Application (Client) ID", isFocused: focusedItem == .calMicrosoftClientID) {
+                            TextField("Public client ID with http://localhost redirect", text: $microsoftClientID)
+                                .focused($textFieldFocus, equals: .microsoftClientID)
+                                .onSubmit { saveMicrosoftClientID() }
+                        }
+                        .id(DestinationFocusItem.calMicrosoftClientID)
+
+                        HStack {
+                            Text("Needs Microsoft Graph Calendars.Read (delegated, public client).")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Theme.inkTertiary)
+                            Spacer()
+                            Button("Save Client ID") { saveMicrosoftClientID() }
+                                .buttonStyle(EditorialSecondaryButtonStyle())
+                                .settingsCapsuleFocus(focusedItem == .calMicrosoftSave)
+                                .id(DestinationFocusItem.calMicrosoftSave)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+            }
+        }
+        .padding(16)
+        .editorialCard()
+    }
+
+    private func calendarAccountRow(_ email: String, onRemove: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(Theme.sage)
+                .frame(width: 6, height: 6)
+            Text(email)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.ink)
+                .lineLimit(1)
+            Spacer()
+            Button("Remove") { onRemove() }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.inkSecondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Theme.elevatedMuted, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 
     // MARK: Notion card
@@ -1373,6 +1635,7 @@ private struct IntegrationsSettings: View {
             case "gdocs": return ("doc.richtext", Color(nsColor: .systemBlue))
             case "gdrive": return ("externaldrive.badge.icloud", Theme.sage)
             case "t3code": return ("sparkles", Theme.vermilion)
+            case "calendars": return ("calendar", Theme.vermilion)
             default: return ("square.and.arrow.up", Theme.inkSecondary)
             }
         }()
@@ -1531,6 +1794,87 @@ private struct IntegrationsSettings: View {
         save(["t3code": ["default_project": "~/.t3/scratch"]])
     }
 
+    private func setSparkCalendar(enabled: Bool) {
+        Task {
+            do {
+                state.calendars = try await state.client?.setSparkCalendar(enabled: enabled)
+                showToast(enabled ? "Spark Desktop calendar enabled." : "Spark Desktop calendar disabled.")
+            } catch {
+                showToast("Could not update Spark setting: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func connectGoogleCalendar() {
+        googleCalConnecting = true
+        Task {
+            do {
+                try await state.client?.connectGoogleCalendar()
+                showToast("Finish signing in to Google Calendar in your browser.")
+            } catch {
+                googleCalConnecting = false
+                showToast("Google Calendar failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func disconnectGoogleCalendar(_ accountID: String) {
+        Task {
+            do {
+                try await state.client?.disconnectGoogleCalendar(accountID)
+                await state.refreshCalendars()
+                showToast("Removed Google Calendar account.")
+            } catch {
+                showToast("Remove failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func connectMicrosoftCalendar() {
+        microsoftCalConnecting = true
+        Task {
+            do {
+                try await state.client?.connectMicrosoftCalendar()
+                showToast("Finish signing in to Microsoft Outlook in your browser.")
+            } catch {
+                microsoftCalConnecting = false
+                showToast("Microsoft Calendar failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func disconnectMicrosoftCalendar(_ accountID: String) {
+        Task {
+            do {
+                try await state.client?.disconnectMicrosoftCalendar(accountID)
+                await state.refreshCalendars()
+                showToast("Removed Microsoft Calendar account.")
+            } catch {
+                showToast("Remove failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func saveMicrosoftClientID() {
+        let trimmed = microsoftClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            do {
+                try await state.client?.putConfig(["calendars": ["microsoft": ["client_id": trimmed]]])
+                await state.refreshCalendars()
+                showToast("Saved Microsoft Client ID.")
+            } catch {
+                showToast("Save failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func syncAllCalendars() {
+        Task {
+            await state.scanUnfiledRecommendations()
+            showToast("Synced calendars and refreshed suggestions.")
+        }
+    }
+
     private static func sameNotionID(_ a: String, _ b: String) -> Bool {
         a.replacingOccurrences(of: "-", with: "") == b.replacingOccurrences(of: "-", with: "")
     }
@@ -1618,6 +1962,7 @@ private struct IntegrationsSettings: View {
         googleClientID = value("google", "client_id")
         let savedT3Default = value("t3code", "default_project")
         t3DefaultProject = savedT3Default.isEmpty ? "~/.t3/scratch" : savedT3Default
+        microsoftClientID = value("calendars", "microsoft", "client_id")
         let drive = (config["outputs"] as? [String: Any])?["gdrive"] as? [String: Any] ?? [:]
         driveSummary = drive["summary"] as? Bool ?? true
         driveTranscript = drive["transcript"] as? Bool ?? true
