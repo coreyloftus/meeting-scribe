@@ -311,6 +311,7 @@ private enum DestinationFocusItem: Hashable {
     case googleUseSharedClient
     case t3DefaultProjectChoose
     case t3DefaultProjectReset
+    case t3CalendarAction
     case t3NewFolder
     case t3FolderEdit(String)
     case t3FolderDelete(String)
@@ -387,6 +388,7 @@ private struct IntegrationsSettings: View {
             items.append(.t3DefaultProjectReset)
         }
         items.append(.t3DefaultProjectChoose)
+        items.append(.t3CalendarAction)
         for folder in state.folders {
             items.append(.t3FolderEdit(folder.id))
             items.append(.t3FolderDelete(folder.id))
@@ -681,6 +683,16 @@ private struct IntegrationsSettings: View {
         case .t3DefaultProjectReset:
             resetT3DefaultProject()
 
+        case .t3CalendarAction:
+            if state.calendarAuthorized {
+                Task {
+                    await state.scanUnfiledRecommendations()
+                    showToast("Scanned unfiled meetings.")
+                }
+            } else {
+                state.connectCalendar()
+            }
+
         case .t3NewFolder:
             t3FolderSheet = .create
 
@@ -845,6 +857,41 @@ private struct IntegrationsSettings: View {
                     .buttonStyle(EditorialSecondaryButtonStyle())
                     .settingsCapsuleFocus(focusedItem == .t3DefaultProjectChoose)
                     .id(DestinationFocusItem.t3DefaultProjectChoose)
+            }
+
+            Divider().overlay(Theme.hairline)
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Calendar matching")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                    Text(state.calendarAuthorized
+                         ? "Connected to Apple Calendar — uses attendees & titles for folder suggestions."
+                         : "Optional — reads Apple Calendar attendees & titles to recommend folders.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.inkSecondary)
+                }
+                Spacer()
+                if state.calendarAuthorized {
+                    Button(state.scanningRecommendations ? "Scanning…" : "Scan Unfiled") {
+                        Task {
+                            await state.scanUnfiledRecommendations()
+                            showToast("Scanned unfiled meetings.")
+                        }
+                    }
+                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .disabled(state.scanningRecommendations)
+                    .settingsCapsuleFocus(focusedItem == .t3CalendarAction)
+                    .id(DestinationFocusItem.t3CalendarAction)
+                } else {
+                    Button("Connect Calendar") {
+                        state.connectCalendar()
+                    }
+                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .settingsCapsuleFocus(focusedItem == .t3CalendarAction)
+                    .id(DestinationFocusItem.t3CalendarAction)
+                }
             }
 
             Divider().overlay(Theme.hairline)

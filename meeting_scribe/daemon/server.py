@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import os
 import shutil
 import socket
@@ -26,6 +27,7 @@ from .. import audio
 from .. import config as config_mod
 from .. import live as live_mod
 from .. import process as process_mod
+from .. import recommend as recommend_mod
 from .. import recorder
 from ..integrations import t3code as t3code_mod
 from ..outputs import Note, REGISTRY, write_one
@@ -70,6 +72,14 @@ async def require_token(request: Request) -> None:
 
 def meeting_public(m: dict, with_outputs: bool = True) -> dict:
     out = dict(m)
+    cal_raw = out.pop("calendar_json", None)
+    if cal_raw:
+        try:
+            out["calendar"] = json.loads(cal_raw)
+        except ValueError:
+            out["calendar"] = None
+    else:
+        out["calendar"] = None
     if with_outputs and DB is not None:
         out["outputs"] = DB.outputs_for(m["id"])
     return out
@@ -164,6 +174,40 @@ def _previous_urls(meeting_id: str) -> dict[str, str]:
 
 # --- job handlers ----------------------------------------------------------------
 
+def _recommend_and_save(meeting_id: str, use_llm: bool = True, force: bool = False) -> bool:
+    """Compute and persist a folder suggestion for an unfiled meeting. Non-fatal."""
+    m = DB.get_meeting(meeting_id)
+    if m is None or m.get("folder_id"):
+        return False
+    if not force and m.get("suggestion_dismissed"):
+        return False
+    folders = DB.list_folders()
+    if not folders:
+        return False
+    filed = DB.list_filed_meetings()
+    transcript = _read_optional(m.get("transcript_path"))
+    rec = recommend_mod.recommend_folder(
+        cfg(), m, folders, filed, transcript=transcript, use_llm=use_llm
+    )
+    if rec is not None:
+        DB.update_meeting(
+            meeting_id,
+            suggested_folder_id=rec.folder_id,
+            suggested_folder_reason=rec.reason,
+            suggested_folder_confidence=rec.confidence,
+            suggestion_dismissed=0,
+        )
+        return True
+    if force and m.get("suggested_folder_id"):
+        DB.update_meeting(
+            meeting_id,
+            suggested_folder_id=None,
+            suggested_folder_reason=None,
+            suggested_folder_confidence=None,
+        )
+    return False
+
+
 def _handle_process(job: Job) -> None:
     m = DB.get_meeting(job.meeting_id)
     if m is None:
@@ -204,6 +248,10 @@ def _handle_process(job: Job) -> None:
         DB.add_output(job.meeting_id, r.target, r.ok, r.url, r.detail)
         BUS.publish("output_pushed", meeting_id=job.meeting_id, target=r.target,
                     ok=r.ok, url=r.url, detail=r.detail)
+    try:
+        _recommend_and_save(job.meeting_id, use_llm=True)
+    except Exception as e:
+        print(f"[scribed] folder recommendation failed for {job.meeting_id}: {e}")
     BUS.publish("meeting_updated", meeting_id=job.meeting_id, status="done")
     if cfg().compress_audio:
         _compress_audio(job.meeting_id, m)
@@ -355,6 +403,24 @@ class T3CodeBody(BaseModel):
     project: str | None = None
 
 
+class CalendarAttendee(BaseModel):
+    name: str = ""
+    email: str = ""
+
+
+class CalendarEventBody(BaseModel):
+    title: str = ""
+    calendar_name: str = ""
+    start: str | None = None
+    end: str | None = None
+    attendees: list[CalendarAttendee] = []
+
+
+class RecommendBody(BaseModel):
+    use_llm: bool = True
+    force: bool = False
+
+
 @api.get("/v1/status")
 def get_status():
     active = JOBS.active()
@@ -467,6 +533,11 @@ def patch_meeting(meeting_id: str, body: MeetingPatch):
         if fid is not None and DB.get_folder(fid) is None:
             raise HTTPException(status_code=404, detail="unknown folder")
         fields["folder_id"] = fid
+        if fid is not None:
+            fields["suggested_folder_id"] = None
+            fields["suggested_folder_reason"] = None
+            fields["suggested_folder_confidence"] = None
+            fields["suggestion_dismissed"] = 0
         folder_changed = True
     if not fields:
         raise HTTPException(status_code=400, detail="nothing to update")
@@ -513,6 +584,49 @@ def delete_folder(folder_id: str):
         raise HTTPException(status_code=404, detail="unknown folder")
     BUS.publish("folders_changed")
     BUS.publish("meeting_updated", meeting_id="*", status="folder_deleted")
+    return {"ok": True}
+
+
+@api.put("/v1/meetings/{meeting_id}/calendar")
+def put_meeting_calendar(meeting_id: str, body: CalendarEventBody):
+    m = DB.get_meeting(meeting_id)
+    if m is None:
+        raise HTTPException(status_code=404, detail="unknown meeting")
+    payload = body.model_dump()
+    DB.update_meeting(meeting_id, calendar_json=json.dumps(payload))
+    try:
+        _recommend_and_save(meeting_id, use_llm=True)
+    except Exception as e:
+        print(f"[scribed] calendar recommendation failed for {meeting_id}: {e}")
+    BUS.publish("meeting_updated", meeting_id=meeting_id, status=m["status"])
+    return {"meeting": meeting_detail(DB.get_meeting(meeting_id))}
+
+
+@api.post("/v1/meetings/{meeting_id}/recommend-folder")
+def post_recommend_folder(meeting_id: str, body: RecommendBody | None = None):
+    m = DB.get_meeting(meeting_id)
+    if m is None:
+        raise HTTPException(status_code=404, detail="unknown meeting")
+    opts = body or RecommendBody()
+    changed = _recommend_and_save(meeting_id, use_llm=opts.use_llm, force=opts.force)
+    if changed or opts.force:
+        BUS.publish("meeting_updated", meeting_id=meeting_id, status=m["status"])
+    return {"meeting": meeting_detail(DB.get_meeting(meeting_id))}
+
+
+@api.post("/v1/meetings/{meeting_id}/dismiss-suggestion")
+def post_dismiss_suggestion(meeting_id: str):
+    m = DB.get_meeting(meeting_id)
+    if m is None:
+        raise HTTPException(status_code=404, detail="unknown meeting")
+    DB.update_meeting(
+        meeting_id,
+        suggested_folder_id=None,
+        suggested_folder_reason=None,
+        suggested_folder_confidence=None,
+        suggestion_dismissed=1,
+    )
+    BUS.publish("meeting_updated", meeting_id=meeting_id, status=m["status"])
     return {"ok": True}
 
 

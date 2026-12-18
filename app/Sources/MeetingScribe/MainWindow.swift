@@ -367,6 +367,9 @@ struct MeetingListView: View {
                                             folderName: state.selectedFolderFilter == nil
                                                 ? state.folder(for: m)?.name
                                                 : nil,
+                                            suggestedFolderName: state.selectedFolderFilter == nil
+                                                ? state.suggestedFolder(for: m)?.name
+                                                : nil,
                                             isSelected: state.selectedMeetingID == m.id
                                                 || (state.isRecording && state.selectedMeetingID == nil
                                                     && m.id == state.recordingMeetingID)
@@ -753,6 +756,7 @@ struct MeetingListView: View {
 struct MeetingRow: View {
     let meeting: Meeting
     var folderName: String? = nil
+    var suggestedFolderName: String? = nil
     let isSelected: Bool
     @State private var hovering = false
 
@@ -794,6 +798,16 @@ struct MeetingRow: View {
                         Text(folderName)
                             .lineLimit(1)
                             .foregroundStyle(Theme.inkSecondary)
+                    } else if let suggestedFolderName {
+                        Text("·")
+                        HStack(spacing: 2.5) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 8.5))
+                            Text("\(suggestedFolderName)?")
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Theme.vermilion)
+                        .help("Suggested folder: \(suggestedFolderName)")
                     }
                     Spacer(minLength: 4)
                     if !syncedTargets.isEmpty {
@@ -1116,6 +1130,9 @@ struct MeetingDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         header(m)
+                        if m.folderId == nil, let suggested = state.suggestedFolder(for: m) {
+                            folderSuggestionBanner(m, suggested: suggested)
+                        }
                         if m.status == "failed", let err = m.error {
                             errorBox(m, err)
                         }
@@ -1298,6 +1315,12 @@ struct MeetingDetailView: View {
                 }
                 .disabled(!m.canSendToT3 || state.sendingToT3MeetingID != nil)
                 Divider()
+                if m.folderId == nil && !state.folders.isEmpty {
+                    Button("Suggest Folder") {
+                        state.recommendFolderNow(m)
+                    }
+                    .disabled(m.isProcessing)
+                }
                 Button("Rename…") {
                     titleDraft = m.displayTitle
                     titleEditing = true
@@ -1652,6 +1675,49 @@ struct MeetingDetailView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(Theme.inkTertiary)
         }
+    }
+
+    @ViewBuilder
+    private func folderSuggestionBanner(_ m: Meeting, suggested: MeetingFolder) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.vermilion)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Move to \(suggested.name)?")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                if let reason = m.suggestedFolderReason, !reason.isEmpty {
+                    Text(reason)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.inkSecondary)
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: 8)
+            Button("Move to \(suggested.name)") {
+                state.setMeetingFolder(m.id, folderID: suggested.id)
+            }
+            .buttonStyle(EditorialPrimaryButtonStyle())
+            Button {
+                state.dismissSuggestedFolder(m)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Theme.inkSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(Theme.elevatedMuted, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss suggestion")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(Theme.vermilionSoft, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Theme.vermilion.opacity(0.25), lineWidth: 1)
+        )
     }
 
     @ViewBuilder

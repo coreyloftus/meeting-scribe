@@ -35,6 +35,19 @@ struct OutputRow: Codable, Equatable, Identifiable {
     var createdAt: String
 }
 
+struct CalendarAttendeeInfo: Codable, Equatable, Hashable {
+    var name: String
+    var email: String
+}
+
+struct CalendarEventInfo: Codable, Equatable, Hashable {
+    var title: String
+    var calendarName: String
+    var start: String?
+    var end: String?
+    var attendees: [CalendarAttendeeInfo]
+}
+
 struct Meeting: Codable, Equatable, Identifiable {
     var id: String
     var basePath: String?
@@ -48,6 +61,11 @@ struct Meeting: Codable, Equatable, Identifiable {
     var summaryEdited: Int?    // 1 = the user edited the summary
     var error: String?
     var folderId: String?
+    var calendar: CalendarEventInfo?
+    var suggestedFolderId: String?
+    var suggestedFolderReason: String?
+    var suggestedFolderConfidence: Double?
+    var suggestionDismissed: Int?
     var outputs: [OutputRow]?
     var transcript: String?    // detail endpoint only
     var userNotes: String?     // detail endpoint only
@@ -318,6 +336,31 @@ struct DaemonClient {
         if let project, !project.isEmpty { body["project"] = project }
         let data = try await request("POST", "v1/meetings/\(meetingID)/t3code", body: body, timeout: 90)
         return try Self.decoder.decode(T3CodeLaunchResult.self, from: data)
+    }
+
+    func saveCalendarEvent(_ meetingID: String, event: CalendarEventInfo) async throws -> Meeting {
+        var body: [String: Any] = [
+            "title": event.title,
+            "calendar_name": event.calendarName,
+            "attendees": event.attendees.map { ["name": $0.name, "email": $0.email] },
+        ]
+        if let start = event.start { body["start"] = start }
+        if let end = event.end { body["end"] = end }
+        let data = try await request("PUT", "v1/meetings/\(meetingID)/calendar", body: body, timeout: 60)
+        return try Self.decoder.decode(MeetingEnvelope.self, from: data).meeting
+    }
+
+    func recommendFolder(_ meetingID: String, useLLM: Bool = true, force: Bool = false) async throws -> Meeting {
+        let data = try await request(
+            "POST", "v1/meetings/\(meetingID)/recommend-folder",
+            body: ["use_llm": useLLM, "force": force],
+            timeout: 60
+        )
+        return try Self.decoder.decode(MeetingEnvelope.self, from: data).meeting
+    }
+
+    func dismissSuggestion(_ meetingID: String) async throws {
+        _ = try await request("POST", "v1/meetings/\(meetingID)/dismiss-suggestion")
     }
 
     func saveSessionNotes(_ notes: String) async throws {
