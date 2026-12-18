@@ -133,6 +133,37 @@ struct BulkApplyResult: Codable, Equatable {
     var movedMeetings: Int
 }
 
+struct CalendarAccountInfo: Codable, Equatable, Identifiable {
+    var id: String
+    var email: String
+}
+
+struct SparkCalendarStatus: Codable, Equatable {
+    var detected: Bool
+    var enabled: Bool
+    var dbPath: String
+    var accountCount: Int
+    var calendarCount: Int
+}
+
+struct OAuthCalendarStatus: Codable, Equatable {
+    var clientConfigured: Bool
+    var connecting: Bool
+    var error: String?
+    var accounts: [CalendarAccountInfo]
+}
+
+struct CalendarsResponse: Codable, Equatable {
+    var spark: SparkCalendarStatus
+    var google: OAuthCalendarStatus
+    var microsoft: OAuthCalendarStatus
+}
+
+struct CalendarSyncResult: Codable, Equatable {
+    var enriched: Int
+    var suggested: Int
+}
+
 struct IntegrationInfo: Codable, Equatable, Identifiable {
     var key: String
     var label: String
@@ -434,6 +465,40 @@ struct DaemonClient {
             timeout: 60
         )
         return try Self.decoder.decode(BulkApplyResult.self, from: data)
+    }
+
+    func calendars() async throws -> CalendarsResponse {
+        try await get("v1/calendars", as: CalendarsResponse.self)
+    }
+
+    func setSparkCalendar(enabled: Bool) async throws -> CalendarsResponse {
+        let data = try await request("PUT", "v1/calendars/spark", body: ["enabled": enabled])
+        return try Self.decoder.decode(CalendarsResponse.self, from: data)
+    }
+
+    func connectGoogleCalendar() async throws {
+        _ = try await request("POST", "v1/calendars/google/connect")
+    }
+
+    func disconnectGoogleCalendar(_ accountID: String) async throws {
+        _ = try await request("DELETE", "v1/calendars/google/\(accountID)")
+    }
+
+    func connectMicrosoftCalendar() async throws {
+        _ = try await request("POST", "v1/calendars/microsoft/connect")
+    }
+
+    func disconnectMicrosoftCalendar(_ accountID: String) async throws {
+        _ = try await request("DELETE", "v1/calendars/microsoft/\(accountID)")
+    }
+
+    func syncCalendars(limit: Int = 40, force: Bool = false) async throws -> CalendarSyncResult {
+        let data = try await request(
+            "POST", "v1/calendars/sync",
+            body: ["limit": limit, "force": force],
+            timeout: 90
+        )
+        return try Self.decoder.decode(CalendarSyncResult.self, from: data)
     }
 
     func saveSessionNotes(_ notes: String) async throws {

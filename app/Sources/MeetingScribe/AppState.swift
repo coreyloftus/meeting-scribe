@@ -38,6 +38,8 @@ final class AppState: ObservableObject {
     @Published var detail: Meeting?                 // full detail for selection
     @Published var integrations: IntegrationsResponse?
     @Published var integrationsChanges = 0          // bumps on each integrations_changed event
+    @Published var calendars: CalendarsResponse?
+    @Published var calendarsChanges = 0             // bumps on each calendars_changed event
     @Published var doctorChecks: [DoctorCheck] = []
     @Published var elapsedSec: Int = 0
     @Published var lastError: String?
@@ -132,6 +134,7 @@ final class AppState: ObservableObject {
                 await refreshFolders()
                 await refreshT3Projects()
                 await refreshIntegrations()
+                await refreshCalendars()
                 startEventStream()
             } catch {
                 daemonUp = false
@@ -216,6 +219,11 @@ final class AppState: ObservableObject {
                 await refreshIntegrations()
                 integrationsChanges += 1
             }
+        case "calendars_changed":
+            Task {
+                await refreshCalendars()
+                calendarsChanges += 1
+            }
         case "hello":
             Task { await refreshStatus(); await refreshLiveTranscript() }
         default:
@@ -283,6 +291,11 @@ final class AppState: ObservableObject {
     func refreshIntegrations() async {
         guard let c = client else { return }
         integrations = try? await c.integrations()
+    }
+
+    func refreshCalendars() async {
+        guard let c = client else { return }
+        calendars = try? await c.calendars()
     }
 
     func refreshDoctor() async {
@@ -489,7 +502,10 @@ final class AppState: ObservableObject {
         attemptedCalendarIDs.removeAll()
         attemptedRecommendIDs.removeAll()
 
-        // First enrich filed meetings with calendar metadata so recurring attendees can be learned.
+        // Enrich from server-side calendars (Spark Desktop, Google Calendar, Microsoft Outlook).
+        _ = try? await c.syncCalendars(limit: 40, force: false)
+
+        // Also enrich from Apple Calendar (EventKit) if authorized.
         if calendarAuthorized {
             for m in meetings.prefix(40) where m.calendar == nil {
                 if let start = meetingDate(m),
@@ -499,7 +515,7 @@ final class AppState: ObservableObject {
             }
         }
 
-        // Then score unfiled meetings using fast deterministic signals (no LLM burst across dozens of rows).
+        // Score any remaining unfiled meetings with deterministic signals.
         if !folders.isEmpty {
             for m in meetings.prefix(25) where m.folderId == nil && m.suggestionDismissed != 1 && !m.isProcessing {
                 _ = try? await c.recommendFolder(m.id, useLLM: false, force: false)

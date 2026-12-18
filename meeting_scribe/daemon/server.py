@@ -29,6 +29,7 @@ from .. import live as live_mod
 from .. import process as process_mod
 from .. import recommend as recommend_mod
 from .. import recorder
+from ..integrations import calendars as calendars_mod
 from ..integrations import t3code as t3code_mod
 from ..outputs import Note, REGISTRY, write_one
 from ..recorder import HELPER_BIN
@@ -46,6 +47,8 @@ TOKEN: str = ""
 RECORDING_LOCK = threading.Lock()
 # Browser consent runs on a background thread; the app learns the result via integrations_changed.
 GOOGLE_CONNECT = {"running": False, "error": None}
+GOOGLE_CAL_CONNECT = {"running": False, "error": None}
+MICROSOFT_CAL_CONNECT = {"running": False, "error": None}
 # Trailing transcript of the current recording; None when not recording.
 LIVE: live_mod.LiveTranscript | None = None
 
@@ -174,8 +177,24 @@ def _previous_urls(meeting_id: str) -> dict[str, str]:
 
 # --- job handlers ----------------------------------------------------------------
 
+def _enrich_meeting_calendar(meeting_id: str, force: bool = False) -> bool:
+    """Attach the best overlapping calendar event from server-side providers (Spark/Google/Microsoft)."""
+    m = DB.get_meeting(meeting_id)
+    if m is None or (m.get("calendar_json") and not force):
+        return False
+    ev = calendars_mod.match_meeting_event(cfg(), m.get("started_at"), m.get("duration_sec"))
+    if not ev:
+        return False
+    DB.update_meeting(meeting_id, calendar_json=json.dumps(ev))
+    return True
+
+
 def _recommend_and_save(meeting_id: str, use_llm: bool = True, force: bool = False) -> bool:
     """Compute and persist a folder suggestion for an unfiled meeting. Non-fatal."""
+    try:
+        _enrich_meeting_calendar(meeting_id)
+    except Exception:
+        pass
     m = DB.get_meeting(meeting_id)
     if m is None or m.get("folder_id"):
         return False
@@ -248,6 +267,10 @@ def _handle_process(job: Job) -> None:
         DB.add_output(job.meeting_id, r.target, r.ok, r.url, r.detail)
         BUS.publish("output_pushed", meeting_id=job.meeting_id, target=r.target,
                     ok=r.ok, url=r.url, detail=r.detail)
+    try:
+        _enrich_meeting_calendar(job.meeting_id)
+    except Exception as e:
+        print(f"[scribed] calendar enrichment failed for {job.meeting_id}: {e}")
     try:
         _recommend_and_save(job.meeting_id, use_llm=True)
     except Exception as e:
@@ -436,6 +459,15 @@ class BulkApplyBody(BaseModel):
     folders: list[BulkApplyFolder] = []
 
 
+class SparkCalendarToggleBody(BaseModel):
+    enabled: bool
+
+
+class CalendarSyncBody(BaseModel):
+    limit: int = 40
+    force: bool = False
+
+
 @api.get("/v1/status")
 def get_status():
     active = JOBS.active()
@@ -607,6 +639,128 @@ def list_t3code_projects():
     return {"projects": t3code_mod.list_projects(cfg())}
 
 
+@api.get("/v1/calendars")
+def get_calendars():
+    c = cfg()
+    return {
+        "spark": calendars_mod.spark_status(c),
+        "google": {
+            "client_configured": bool(c.google_client_id and c.google_client_secret),
+            "connecting": GOOGLE_CAL_CONNECT["running"],
+            "error": GOOGLE_CAL_CONNECT["error"],
+            "accounts": calendars_mod.list_google_accounts(c),
+        },
+        "microsoft": {
+            "client_configured": bool(c.microsoft_client_id),
+            "connecting": MICROSOFT_CAL_CONNECT["running"],
+            "error": MICROSOFT_CAL_CONNECT["error"],
+            "accounts": calendars_mod.list_microsoft_accounts(c),
+        },
+    }
+
+
+@api.put("/v1/calendars/spark")
+def put_spark_calendar(body: SparkCalendarToggleBody):
+    config_mod.write_patch({"calendars": {"spark": {"enabled": body.enabled}}})
+    BUS.publish("calendars_changed")
+    return get_calendars()
+
+
+@api.post("/v1/calendars/google/connect")
+def connect_google_calendar():
+    c = cfg()
+    if not (c.google_client_id and c.google_client_secret):
+        raise HTTPException(
+            status_code=409,
+            detail="No Google OAuth client is configured. Install a release with a shared client "
+                   "or add a desktop client under Google Docs & Drive → Advanced in Settings.",
+        )
+    if GOOGLE_CAL_CONNECT["running"]:
+        return {"ok": True, "pending": True}
+    GOOGLE_CAL_CONNECT.update(running=True, error=None)
+
+    def run() -> None:
+        try:
+            calendars_mod.connect_google_account(c)
+        except Exception as e:
+            GOOGLE_CAL_CONNECT["error"] = str(e)
+        finally:
+            GOOGLE_CAL_CONNECT["running"] = False
+            BUS.publish("calendars_changed")
+
+    threading.Thread(target=run, name="google-cal-connect", daemon=True).start()
+    return {"ok": True, "pending": True}
+
+
+@api.delete("/v1/calendars/google/{account_id}")
+def delete_google_calendar(account_id: str):
+    if not calendars_mod.disconnect_google_account(cfg(), account_id):
+        raise HTTPException(status_code=404, detail="unknown Google Calendar account")
+    BUS.publish("calendars_changed")
+    return {"ok": True}
+
+
+@api.post("/v1/calendars/microsoft/connect")
+def connect_microsoft_calendar():
+    c = cfg()
+    if not c.microsoft_client_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Add your Microsoft Azure OAuth Client ID under Calendars → Microsoft Outlook first.",
+        )
+    if MICROSOFT_CAL_CONNECT["running"]:
+        return {"ok": True, "pending": True}
+    MICROSOFT_CAL_CONNECT.update(running=True, error=None)
+
+    def run() -> None:
+        try:
+            calendars_mod.connect_microsoft_account(c)
+        except Exception as e:
+            MICROSOFT_CAL_CONNECT["error"] = str(e)
+        finally:
+            MICROSOFT_CAL_CONNECT["running"] = False
+            BUS.publish("calendars_changed")
+
+    threading.Thread(target=run, name="ms-cal-connect", daemon=True).start()
+    return {"ok": True, "pending": True}
+
+
+@api.delete("/v1/calendars/microsoft/{account_id}")
+def delete_microsoft_calendar(account_id: str):
+    if not calendars_mod.disconnect_microsoft_account(cfg(), account_id):
+        raise HTTPException(status_code=404, detail="unknown Microsoft Calendar account")
+    BUS.publish("calendars_changed")
+    return {"ok": True}
+
+
+@api.post("/v1/calendars/sync")
+def post_calendars_sync(body: CalendarSyncBody | None = None):
+    opts = body or CalendarSyncBody()
+    limit = max(1, min(opts.limit, 100))
+    meetings = DB.list_meetings(limit=limit)
+    enriched = 0
+    for m in meetings:
+        if m.get("status") == "recording":
+            continue
+        try:
+            if _enrich_meeting_calendar(m["id"], force=opts.force):
+                enriched += 1
+        except Exception:
+            pass
+    suggested = 0
+    if DB.list_folders():
+        for m in meetings:
+            if not m.get("folder_id") and not m.get("suggestion_dismissed") and m.get("status") == "done":
+                try:
+                    if _recommend_and_save(m["id"], use_llm=False, force=False):
+                        suggested += 1
+                except Exception:
+                    pass
+    if enriched or suggested:
+        BUS.publish("meeting_updated", meeting_id="*", status="calendar_synced")
+    return {"ok": True, "enriched": enriched, "suggested": suggested}
+
+
 @api.post("/v1/folders/auto-categorize/plan")
 def post_bulk_categorize_plan(body: BulkPlanBody | None = None):
     limit = max(1, min((body.limit if body else 80), 150))
@@ -615,6 +769,20 @@ def post_bulk_categorize_plan(body: BulkPlanBody | None = None):
         m for m in DB.list_meetings(limit=limit, folder_id="__unfiled__")
         if m.get("status") == "done" and (m.get("summary_md") or m.get("title"))
     ]
+    # Enrich unfiled meetings with local/connected calendar context before planning.
+    has_spark = c.spark_calendar_enabled and calendars_mod.resolve_spark_db(c) is not None
+    has_remote = bool(calendars_mod.list_google_accounts(c) or calendars_mod.list_microsoft_accounts(c))
+    if has_spark or has_remote:
+        enrich_cap = limit if has_spark and not has_remote else min(limit, 25)
+        for m in unfiled[:enrich_cap]:
+            if not m.get("calendar_json"):
+                try:
+                    if _enrich_meeting_calendar(m["id"]):
+                        refreshed = DB.get_meeting(m["id"])
+                        if refreshed:
+                            m["calendar_json"] = refreshed.get("calendar_json")
+                except Exception:
+                    pass
     existing_folders = DB.list_folders()
     filed = DB.list_filed_meetings()
     t3_projects = t3code_mod.list_projects(c)
