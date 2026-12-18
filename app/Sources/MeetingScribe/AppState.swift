@@ -32,6 +32,7 @@ final class AppState: ObservableObject {
     @Published var status: DaemonStatus?
     @Published var meetings: [Meeting] = []
     @Published var folders: [MeetingFolder] = []
+    @Published var t3Projects: [T3ProjectInfo] = []
     @Published var selectedMeetingID: String?
     @Published var selectedFolderFilter: String? = nil   // nil = all, "__unfiled__", or folder id
     @Published var detail: Meeting?                 // full detail for selection
@@ -45,6 +46,7 @@ final class AppState: ObservableObject {
     @Published var sendingToT3MeetingID: String?
     @Published var calendarAuthorized = CalendarHelper.shared.isAuthorized
     @Published var scanningRecommendations = false
+    @Published var showAutoCategorizeSheet = false
     @Published var liveTranscript: LiveTranscript?
     @Published var activeDetailTab: DetailTab = .summary
     @Published var activeSettingsTab: SettingsTab = .destinations
@@ -128,6 +130,7 @@ final class AppState: ObservableObject {
                 lastError = nil
                 await refreshMeetings()
                 await refreshFolders()
+                await refreshT3Projects()
                 await refreshIntegrations()
                 startEventStream()
             } catch {
@@ -254,6 +257,13 @@ final class AppState: ObservableObject {
                !list.contains(where: { $0.id == filter }) {
                 selectedFolderFilter = nil
             }
+        }
+    }
+
+    func refreshT3Projects() async {
+        guard let c = client else { return }
+        if let list = try? await c.t3Projects() {
+            t3Projects = list
         }
     }
 
@@ -502,9 +512,26 @@ final class AppState: ObservableObject {
 
     func t3ProjectLabel(for meeting: Meeting) -> String {
         if let p = folder(for: meeting)?.t3Project, !p.isEmpty {
-            return shortProjectName(p)
+            return t3ProjectDisplayName(for: p)
         }
-        return shortProjectName(integrations?.t3code?.defaultProject)
+        return t3ProjectDisplayName(for: integrations?.t3code?.defaultProject)
+    }
+
+    func t3ProjectDisplayName(for pathOrID: String?) -> String {
+        let trimmed = (pathOrID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            if let match = t3Projects.first(where: {
+                $0.workspaceRoot == trimmed || $0.workspaceRoot == expanded || $0.id == trimmed
+            }) {
+                return match.title
+            }
+        }
+        return shortProjectName(pathOrID)
+    }
+
+    var unfiledDoneCount: Int {
+        meetings.filter { $0.folderId == nil && $0.status == "done" }.count
     }
 
     func createFolder(name: String, t3Project: String?, assignToMeetingID: String? = nil) {

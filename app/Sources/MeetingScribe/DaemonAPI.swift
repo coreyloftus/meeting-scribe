@@ -95,6 +95,44 @@ struct T3CodeLaunchResult: Codable, Equatable {
     var appUrl: String?
 }
 
+struct T3ProjectInfo: Codable, Equatable, Identifiable, Hashable {
+    var id: String
+    var title: String
+    var workspaceRoot: String
+    var pinned: Bool
+    var isScratch: Bool
+}
+
+struct BulkPlanMeeting: Codable, Equatable, Identifiable {
+    var meetingId: String
+    var meetingTitle: String
+    var startedAt: String?
+    var reason: String
+    var confidence: Double
+    var id: String { meetingId }
+}
+
+struct BulkPlanFolder: Codable, Equatable, Identifiable {
+    var key: String
+    var existingId: String?
+    var name: String
+    var t3Project: String?
+    var meetings: [BulkPlanMeeting]
+    var id: String { key }
+}
+
+struct BulkCategorizePlan: Codable, Equatable {
+    var folders: [BulkPlanFolder]
+    var unassignedCount: Int
+    var totalUnfiled: Int
+    var source: String
+}
+
+struct BulkApplyResult: Codable, Equatable {
+    var createdFolders: Int
+    var movedMeetings: Int
+}
+
 struct IntegrationInfo: Codable, Equatable, Identifiable {
     var key: String
     var label: String
@@ -361,6 +399,41 @@ struct DaemonClient {
 
     func dismissSuggestion(_ meetingID: String) async throws {
         _ = try await request("POST", "v1/meetings/\(meetingID)/dismiss-suggestion")
+    }
+
+    struct T3ProjectsEnvelope: Codable { var projects: [T3ProjectInfo] }
+    func t3Projects() async throws -> [T3ProjectInfo] {
+        try await get("v1/t3code/projects", as: T3ProjectsEnvelope.self).projects
+    }
+
+    struct BulkPlanEnvelope: Codable { var plan: BulkCategorizePlan }
+    func bulkCategorizePlan(limit: Int = 80) async throws -> BulkCategorizePlan {
+        let data = try await request(
+            "POST", "v1/folders/auto-categorize/plan",
+            body: ["limit": limit],
+            timeout: 120
+        )
+        return try Self.decoder.decode(BulkPlanEnvelope.self, from: data).plan
+    }
+
+    func applyBulkCategorize(
+        _ folders: [(existingId: String?, name: String, t3Project: String?, meetingIds: [String])]
+    ) async throws -> BulkApplyResult {
+        let payload: [[String: Any]] = folders.map { f in
+            var obj: [String: Any] = [
+                "name": f.name,
+                "meeting_ids": f.meetingIds,
+            ]
+            if let existingId = f.existingId { obj["existing_id"] = existingId }
+            if let proj = f.t3Project, !proj.isEmpty { obj["t3_project"] = proj }
+            return obj
+        }
+        let data = try await request(
+            "POST", "v1/folders/auto-categorize/apply",
+            body: ["folders": payload],
+            timeout: 60
+        )
+        return try Self.decoder.decode(BulkApplyResult.self, from: data)
     }
 
     func saveSessionNotes(_ notes: String) async throws {

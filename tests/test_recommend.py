@@ -13,6 +13,7 @@ from meeting_scribe import recommend
 from meeting_scribe.config import Config
 from meeting_scribe.daemon import db as db_mod
 from meeting_scribe.daemon import server as server_mod
+from meeting_scribe.integrations import t3code
 
 
 def _cfg() -> Config:
@@ -159,6 +160,100 @@ class FolderRecommendationTests(unittest.TestCase):
                 r = client.patch("/v1/meetings/m-new", headers=headers, json={"folder_id": f_glide["id"]})
                 self.assertEqual(r.json()["meeting"]["folder_id"], f_glide["id"])
                 self.assertIsNone(r.json()["meeting"]["suggested_folder_id"])
+            finally:
+                server_mod.DB, server_mod.TOKEN = prev_db, prev_tok
+                db.close()
+
+    def test_t3_list_projects_reads_active_projects_sorted(self) -> None:
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            t3_home = Path(tmp)
+            ud = t3_home / "userdata"
+            ud.mkdir()
+            conn = sqlite3.connect(str(ud / "statev2.sqlite"))
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                  project_id TEXT PRIMARY KEY,
+                  title TEXT,
+                  workspace_root TEXT,
+                  pinned_at TEXT,
+                  archived_at TEXT,
+                  deleted_at TEXT
+                );
+                INSERT INTO projection_projects VALUES
+                  ('p-scratch', 'No project', '/Users/u/.t3/scratch', NULL, NULL, NULL),
+                  ('p-beta', 'beta-app', '/Users/u/dev/beta', NULL, NULL, NULL),
+                  ('p-alpha', 'alpha-app', '/Users/u/dev/alpha', '2026-12-01T00:00:00Z', NULL, NULL),
+                  ('p-arch', 'old-app', '/Users/u/dev/old', NULL, '2026-11-01T00:00:00Z', NULL),
+                  ('p-del', 'gone-app', '/Users/u/dev/gone', NULL, NULL, '2026-11-02T00:00:00Z');
+                """
+            )
+            conn.close()
+            projects = t3code.list_projects(home_dir=t3_home)
+            self.assertEqual([p["title"] for p in projects], ["alpha-app", "beta-app", "No project"])
+            self.assertTrue(projects[0]["pinned"])
+            self.assertTrue(projects[-1]["is_scratch"])
+
+            # Missing home returns empty cleanly
+            self.assertEqual(t3code.list_projects(home_dir=Path(tmp) / "missing"), [])
+
+    def test_bulk_auto_categorize_plan_and_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = db_mod.Database(Path(tmp) / "meetings.db")
+            prev_db, prev_tok = server_mod.DB, server_mod.TOKEN
+            server_mod.DB = db
+            server_mod.TOKEN = "tok"
+            client = TestClient(server_mod.app)
+            headers = {"Authorization": "Bearer tok"}
+            try:
+                db.upsert_meeting("m1", status="done", title="Alpha roadmap", summary_md="Plan Q1 alpha release")
+                db.upsert_meeting("m2", status="done", title="Alpha bugs", summary_md="Triage alpha staging bugs")
+                db.upsert_meeting("m3", status="done", title="Beta design", summary_md="Review beta homepage")
+
+                fake_t3_projects = [
+                    {"id": "p1", "title": "alpha", "workspace_root": "/Users/u/dev/alpha", "pinned": True, "is_scratch": False},
+                    {"id": "p2", "title": "beta", "workspace_root": "/Users/u/dev/beta", "pinned": False, "is_scratch": False},
+                ]
+                fake_llm_plan = json.dumps({
+                    "folders": [
+                        {"key": "new:1", "name": "Alpha", "t3_project": "/Users/u/dev/alpha"},
+                        {"key": "new:2", "name": "Beta", "t3_project": "/Users/u/dev/beta"},
+                    ],
+                    "assignments": [
+                        {"meeting_id": "m1", "folder_key": "new:1", "confidence": 0.92, "reason": "Alpha roadmap"},
+                        {"meeting_id": "m2", "folder_key": "new:1", "confidence": 0.9, "reason": "Alpha bugs"},
+                        {"meeting_id": "m3", "folder_key": "new:2", "confidence": 0.88, "reason": "Beta design"},
+                    ],
+                })
+
+                with mock.patch.object(t3code, "list_projects", return_value=fake_t3_projects), \
+                     mock.patch("meeting_scribe.llm._generate", return_value=fake_llm_plan):
+                    r = client.post("/v1/folders/auto-categorize/plan", headers=headers, json={})
+                self.assertEqual(r.status_code, 200)
+                plan = r.json()["plan"]
+                self.assertEqual(len(plan["folders"]), 2)
+                self.assertEqual(plan["folders"][0]["name"], "Alpha")
+                self.assertEqual(plan["folders"][0]["t3_project"], "/Users/u/dev/alpha")
+                self.assertEqual(len(plan["folders"][0]["meetings"]), 2)
+
+                apply_body = {
+                    "folders": [
+                        {
+                            "existing_id": f["existing_id"],
+                            "name": f["name"],
+                            "t3_project": f["t3_project"],
+                            "meeting_ids": [m["meeting_id"] for m in f["meetings"]],
+                        }
+                        for f in plan["folders"]
+                    ]
+                }
+                r = client.post("/v1/folders/auto-categorize/apply", headers=headers, json=apply_body)
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["created_folders"], 2)
+                self.assertEqual(r.json()["moved_meetings"], 3)
+                self.assertIsNotNone(db.get_meeting("m1")["folder_id"])
+                self.assertIsNotNone(db.get_meeting("m3")["folder_id"])
             finally:
                 server_mod.DB, server_mod.TOKEN = prev_db, prev_tok
                 db.close()

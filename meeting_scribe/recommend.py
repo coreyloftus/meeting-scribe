@@ -462,3 +462,276 @@ def recommend_folder(
             source="signals",
         )
     return None
+
+
+def _compact_meeting_line(m: dict) -> str:
+    """One compact summary line per meeting for batched bulk categorization."""
+    mid = m["id"]
+    date = (m.get("started_at") or mid)[:10]
+    title = re.sub(r"^\d{4}-\d{2}-\d{2}\s+", "", (m.get("title") or mid).strip())
+    cal = parse_calendar(m.get("calendar_json"))
+    cal_bits: list[str] = []
+    if cal.get("calendar_name"):
+        cal_bits.append(f"cal={cal['calendar_name']}")
+    if cal.get("title") and cal["title"].strip().lower() != title.lower():
+        cal_bits.append(f"event={cal['title'].strip()}")
+    att_names = list(_attendee_emails(cal).values())
+    if att_names:
+        cal_bits.append("people=" + ",".join(att_names[:5]))
+    summary = (m.get("summary_md") or "").strip()
+    snippet = re.sub(r"\s+", " ", summary)[:220]
+    parts = [f"id={mid}", f"date={date}", f"title={title!r}"]
+    if cal_bits:
+        parts.append(" ".join(cal_bits))
+    if snippet:
+        parts.append(f"notes={snippet!r}")
+    return "- " + " | ".join(parts)
+
+
+def plan_bulk_categorization(
+    cfg: Config,
+    unfiled_meetings: list[dict],
+    existing_folders: list[dict],
+    filed_meetings: list[dict],
+    t3_projects: list[dict] | None = None,
+    max_meetings: int = 80,
+) -> dict:
+    """Propose folders (reusing existing ones + suggesting new ones) and meeting assignments.
+
+    Returns a reviewable plan without mutating the database.
+    """
+    candidates = [m for m in unfiled_meetings if not m.get("folder_id")][:max_meetings]
+    if not candidates:
+        return {
+            "folders": [],
+            "unassigned_count": 0,
+            "total_unfiled": 0,
+            "source": "empty",
+        }
+
+    existing_by_id = {f["id"]: f for f in existing_folders}
+    existing_by_lower = {f["name"].strip().lower(): f for f in existing_folders}
+    projects = [p for p in (t3_projects or []) if not p.get("is_scratch")]
+    project_roots = {p["workspace_root"] for p in projects if p.get("workspace_root")}
+    project_by_lower = {p["title"].strip().lower(): p["workspace_root"] for p in projects if p.get("workspace_root")}
+
+    # Try batched LLM organization first so fresh users with 0 folders get cohesive clusters.
+    llm_plan = _llm_bulk_plan(cfg, candidates, existing_folders, projects)
+    if llm_plan is not None:
+        return _normalize_bulk_plan(
+            llm_plan, candidates, existing_by_id, existing_by_lower, project_roots, project_by_lower, source="llm"
+        )
+
+    # Deterministic fallback when LLM is unavailable: match existing folders or T3 projects.
+    fallback_folders: list[dict] = []
+    if existing_folders:
+        candidate_folders = existing_folders
+    else:
+        candidate_folders = [
+            {"id": f"new:{i}", "name": p["title"], "t3_project": p.get("workspace_root")}
+            for i, p in enumerate(projects)
+        ]
+
+    assignments_by_key: dict[str, list[dict]] = defaultdict(list)
+    folder_meta: dict[str, dict] = {}
+    for m in candidates:
+        rec = recommend_folder(cfg, m, candidate_folders, filed_meetings, use_llm=False)
+        if rec is None:
+            continue
+        f_obj = next((f for f in candidate_folders if f["id"] == rec.folder_id), None)
+        if f_obj is None:
+            continue
+        key = f_obj["id"]
+        folder_meta[key] = f_obj
+        assignments_by_key[key].append({
+            "meeting_id": m["id"],
+            "meeting_title": m.get("title") or m["id"],
+            "started_at": m.get("started_at"),
+            "reason": rec.reason,
+            "confidence": rec.confidence,
+        })
+
+    assigned_ids: set[str] = set()
+    for key, items in sorted(assignments_by_key.items(), key=lambda kv: -len(kv[1])):
+        f_obj = folder_meta[key]
+        existing_id = key if key in existing_by_id else None
+        for it in items:
+            assigned_ids.add(it["meeting_id"])
+        fallback_folders.append({
+            "key": key,
+            "existing_id": existing_id,
+            "name": f_obj["name"],
+            "t3_project": f_obj.get("t3_project"),
+            "meetings": items,
+        })
+
+    return {
+        "folders": fallback_folders,
+        "unassigned_count": len(candidates) - len(assigned_ids),
+        "total_unfiled": len(candidates),
+        "source": "signals",
+    }
+
+
+def _llm_bulk_plan(
+    cfg: Config,
+    candidates: list[dict],
+    existing_folders: list[dict],
+    t3_projects: list[dict],
+) -> dict | None:
+    folder_section = (
+        "\n".join(
+            f"- key={f['id']!r}, name={f['name']!r}"
+            + (f", t3_project={f['t3_project']!r}" if f.get("t3_project") else "")
+            for f in existing_folders
+        )
+        if existing_folders
+        else "(none yet)"
+    )
+    project_section = (
+        "\n".join(
+            f"- title={p['title']!r}, workspace_root={p['workspace_root']!r}"
+            for p in t3_projects[:20]
+        )
+        if t3_projects
+        else "(none)"
+    )
+    meeting_lines = "\n".join(_compact_meeting_line(m) for m in candidates)
+
+    prompt = (
+        "You are organizing a user's recorded meetings into clean, purpose-driven folders.\n"
+        "Rules:\n"
+        "1. Reuse existing folders whenever a meeting clearly belongs in one.\n"
+        "2. Propose 2 to 7 concise new folders ONLY for clear recurring themes, companies, clients, or projects among the unfiled meetings.\n"
+        "3. If a folder corresponds to one of the user's T3 Code projects below, set its `t3_project` to that project's exact `workspace_root`; otherwise null.\n"
+        "4. Only assign a meeting when confident (>= 0.65). Leave ambiguous or one-off calls unassigned.\n"
+        "5. Output ONLY valid JSON matching this schema:\n"
+        '{"folders": [{"key": "<existing key or new:1>", "name": "<Folder Name>", "t3_project": "<workspace_root or null>"}], '
+        '"assignments": [{"meeting_id": "<id>", "folder_key": "<key>", "confidence": 0.0, "reason": "<short reason under 80 chars>"}]}\n\n'
+        f"Existing folders:\n{folder_section}\n\n"
+        f"User's T3 Code projects:\n{project_section}\n\n"
+        f"Unfiled meetings ({len(candidates)}):\n{meeting_lines}"
+    )
+
+    try:
+        raw = llm._generate(cfg, prompt, max_tokens=min(4096, max(1200, len(candidates) * 70)))
+    except Exception:
+        return None
+
+    m = re.search(r"\{[\s\S]*\}", raw)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+def _normalize_bulk_plan(
+    raw_plan: dict,
+    candidates: list[dict],
+    existing_by_id: dict[str, dict],
+    existing_by_lower: dict[str, dict],
+    project_roots: set[str],
+    project_by_lower: dict[str, str],
+    source: str,
+) -> dict:
+    meeting_by_id = {m["id"]: m for m in candidates}
+
+    # Normalize folders map keyed by raw key -> canonical descriptor.
+    folder_defs: dict[str, dict] = {}
+    for raw_f in raw_plan.get("folders") or []:
+        if not isinstance(raw_f, dict):
+            continue
+        key = str(raw_f.get("key") or "").strip()
+        name = str(raw_f.get("name") or "").strip()
+        if not key and not name:
+            continue
+        existing = existing_by_id.get(key) or existing_by_lower.get(name.lower())
+        if existing:
+            canon_key = existing["id"]
+            folder_defs[key or canon_key] = {
+                "key": canon_key,
+                "existing_id": existing["id"],
+                "name": existing["name"],
+                "t3_project": existing.get("t3_project"),
+            }
+        else:
+            if not name:
+                continue
+            proj = raw_f.get("t3_project")
+            if isinstance(proj, str):
+                proj = proj.strip() or None
+            else:
+                proj = None
+            if proj and proj not in project_roots:
+                proj = project_by_lower.get(name.lower())
+            elif not proj:
+                proj = project_by_lower.get(name.lower())
+            canon_key = key or f"new:{name.lower()}"
+            folder_defs[canon_key] = {
+                "key": canon_key,
+                "existing_id": None,
+                "name": name,
+                "t3_project": proj,
+            }
+
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    canonical_meta: dict[str, dict] = {}
+    seen_meetings: set[str] = set()
+
+    for raw_a in raw_plan.get("assignments") or []:
+        if not isinstance(raw_a, dict):
+            continue
+        mid = str(raw_a.get("meeting_id") or "").strip()
+        fkey = str(raw_a.get("folder_key") or "").strip()
+        if not mid or mid not in meeting_by_id or mid in seen_meetings:
+            continue
+        try:
+            conf = float(raw_a.get("confidence", 0.75))
+        except (TypeError, ValueError):
+            conf = 0.0
+        if conf < MIN_LLM_CONFIDENCE:
+            continue
+        fdef = folder_defs.get(fkey)
+        if fdef is None and fkey in existing_by_id:
+            ex = existing_by_id[fkey]
+            fdef = {
+                "key": ex["id"],
+                "existing_id": ex["id"],
+                "name": ex["name"],
+                "t3_project": ex.get("t3_project"),
+            }
+        if fdef is None:
+            continue
+        seen_meetings.add(mid)
+        m = meeting_by_id[mid]
+        ckey = fdef["key"]
+        canonical_meta[ckey] = fdef
+        reason = str(raw_a.get("reason") or "").strip()[:120] or f"Matches {fdef['name']}"
+        grouped[ckey].append({
+            "meeting_id": mid,
+            "meeting_title": m.get("title") or mid,
+            "started_at": m.get("started_at"),
+            "reason": reason,
+            "confidence": round(min(max(conf, 0.0), 1.0), 2),
+        })
+
+    out_folders: list[dict] = []
+    for ckey, items in sorted(grouped.items(), key=lambda kv: -len(kv[1])):
+        meta = canonical_meta[ckey]
+        out_folders.append({
+            "key": meta["key"],
+            "existing_id": meta["existing_id"],
+            "name": meta["name"],
+            "t3_project": meta["t3_project"],
+            "meetings": items,
+        })
+
+    return {
+        "folders": out_folders,
+        "unassigned_count": len(candidates) - len(seen_meetings),
+        "total_unfiled": len(candidates),
+        "source": source,
+    }

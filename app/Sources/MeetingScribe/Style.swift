@@ -491,10 +491,57 @@ func pickDirectoryPath(title: String, initialPath: String? = nil) -> String? {
     return panel.runModal() == .OK ? panel.url?.path : nil
 }
 
+/// Wrapping horizontal layout for metadata pills and sync badges so chips never crush vertically.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+    var rowSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxRowWidth: CGFloat = 0
+
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                maxRowWidth = max(maxRowWidth, x - spacing)
+                x = 0
+                y += rowHeight + rowSpacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        maxRowWidth = max(maxRowWidth, x > 0 ? x - spacing : 0)
+        return CGSize(width: proposal.width ?? maxRowWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + rowSpacing
+                rowHeight = 0
+            }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
 /// Modal sheet to create or edit a meeting folder and its optional T3 Code project mapping.
 struct FolderEditorSheet: View {
     let heading: String
     let confirmLabel: String
+    let t3Projects: [T3ProjectInfo]
     @State private var name: String
     @State private var t3Project: String
     let onCancel: () -> Void
@@ -504,6 +551,7 @@ struct FolderEditorSheet: View {
     init(
         heading: String,
         confirmLabel: String,
+        t3Projects: [T3ProjectInfo] = [],
         initialName: String = "",
         initialProject: String = "",
         onCancel: @escaping () -> Void,
@@ -511,10 +559,33 @@ struct FolderEditorSheet: View {
     ) {
         self.heading = heading
         self.confirmLabel = confirmLabel
+        self.t3Projects = t3Projects
         _name = State(initialValue: initialName)
         _t3Project = State(initialValue: initialProject)
         self.onCancel = onCancel
         self.onSave = onSave
+    }
+
+    private var nonScratchProjects: [T3ProjectInfo] {
+        t3Projects.filter { !$0.isScratch }
+    }
+
+    private var folderNamePlaceholder: String {
+        let examples = nonScratchProjects.prefix(3).map(\.title)
+        if !examples.isEmpty {
+            return "e.g. \(examples.joined(separator: ", "))"
+        }
+        return "e.g. Work, Clients, Personal"
+    }
+
+    private var selectedProjectMenuLabel: String {
+        let trimmed = t3Project.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "Default project" }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        if let match = t3Projects.first(where: { $0.workspaceRoot == trimmed || $0.workspaceRoot == expanded || $0.id == trimmed }) {
+            return match.title
+        }
+        return shortProjectName(trimmed)
     }
 
     private var canSave: Bool {
@@ -531,7 +602,7 @@ struct FolderEditorSheet: View {
                 Text("Folder name")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(Theme.inkSecondary)
-                TextField("e.g. Glide, FAOS, Personal", text: $name)
+                TextField(folderNamePlaceholder, text: $name)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13.5))
                     .foregroundStyle(Theme.ink)
@@ -546,14 +617,78 @@ struct FolderEditorSheet: View {
                     .onSubmit { if canSave { submit() } }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text("T3 Code project (optional)")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(Theme.inkSecondary)
+
+                if !t3Projects.isEmpty {
+                    Menu {
+                        Button("Default project") { t3Project = "" }
+                        Divider()
+                        ForEach(nonScratchProjects) { proj in
+                            Button {
+                                t3Project = proj.workspaceRoot
+                                if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    name = proj.title
+                                }
+                            } label: {
+                                let label = "\(proj.title)  —  \(abbreviateHomePath(proj.workspaceRoot))"
+                                if t3Project == proj.workspaceRoot {
+                                    Label(label, systemImage: "checkmark")
+                                } else {
+                                    Text(label)
+                                }
+                            }
+                        }
+                        if let scratch = t3Projects.first(where: { $0.isScratch }) {
+                            Divider()
+                            Button {
+                                t3Project = scratch.workspaceRoot
+                            } label: {
+                                if t3Project == scratch.workspaceRoot {
+                                    Label(scratch.title, systemImage: "checkmark")
+                                } else {
+                                    Text(scratch.title)
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("Choose Folder…") {
+                            if let path = pickDirectoryPath(title: "Choose T3 Code Project Folder", initialPath: t3Project) {
+                                t3Project = path
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Theme.vermilion)
+                            Text(selectedProjectMenuLabel)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                            Spacer()
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Theme.inkTertiary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7.5)
+                        .background(Theme.elevatedMuted, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Theme.hairlineStrong, lineWidth: 1)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                }
+
                 HStack(spacing: 8) {
-                    TextField("Leave blank to use default project", text: $t3Project)
+                    TextField("Path to T3 Code project (or leave blank for default)", text: $t3Project)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12.5, design: .monospaced))
+                        .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(Theme.ink)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
@@ -568,8 +703,9 @@ struct FolderEditorSheet: View {
                         }
                     }
                     .buttonStyle(EditorialSecondaryButtonStyle())
+                    .fixedSize()
                 }
-                Text("Meetings in this folder open new T3 Code threads in this project directory.")
+                Text("Meetings in this folder open new T3 Code threads in this project.")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.inkTertiary)
             }
@@ -593,7 +729,7 @@ struct FolderEditorSheet: View {
             .padding(.top, 4)
         }
         .padding(22)
-        .frame(width: 440)
+        .frame(width: 460)
         .background(Theme.canvas)
         .onAppear { nameFocused = true }
     }
@@ -604,4 +740,12 @@ struct FolderEditorSheet: View {
         let trimmedProject = t3Project.trimmingCharacters(in: .whitespacesAndNewlines)
         onSave(trimmedName, trimmedProject.isEmpty ? nil : trimmedProject)
     }
+}
+
+func abbreviateHomePath(_ path: String) -> String {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    if path.hasPrefix(home) {
+        return "~" + String(path.dropFirst(home.count))
+    }
+    return path
 }
