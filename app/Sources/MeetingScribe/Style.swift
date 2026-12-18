@@ -280,6 +280,7 @@ struct SyncMicroBadge: View {
         case "gdocs": return "G"
         case "gdrive": return "D"
         case "markdown": return "M"
+        case "t3code": return "T"
         default: return String(target.prefix(1)).uppercased()
         }
     }
@@ -290,6 +291,7 @@ struct SyncMicroBadge: View {
         case "gdocs": return "Synced to Google Docs"
         case "gdrive": return "Saved to Google Drive"
         case "markdown": return "Saved as Markdown"
+        case "t3code": return "Sent to T3 Code"
         default: return "Synced to \(target)"
         }
     }
@@ -438,4 +440,168 @@ func durationText(_ sec: Int) -> String {
     if sec < 60 { return "\(sec)s" }
     let m = sec / 60
     return m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m) min"
+}
+
+/// Human-friendly label for a T3 Code project path or ID.
+func shortProjectName(_ raw: String?) -> String {
+    let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || trimmed == "~/.t3/scratch" || trimmed.hasSuffix("/.t3/scratch") {
+        return "No project"
+    }
+    if trimmed.contains("/") {
+        let name = (trimmed as NSString).lastPathComponent
+        return name.isEmpty ? trimmed : name
+    }
+    return trimmed
+}
+
+/// Converts a hosted T3 Code thread URL into a native `t3code://` deep link when possible.
+func t3AppURL(from urlString: String) -> URL? {
+    if urlString.hasPrefix("t3code://") || urlString.hasPrefix("t3code-dev://") {
+        return URL(string: urlString)
+    }
+    if let comps = URLComponents(string: urlString), comps.path.hasPrefix("/threads/") {
+        let rest = String(comps.path.dropFirst("/threads/".count))
+        if !rest.isEmpty {
+            let query = comps.percentEncodedQuery.map { "?\($0)" } ?? ""
+            if let deep = URL(string: "t3code://threads/\(rest)\(query)") {
+                return deep
+            }
+        }
+    }
+    return URL(string: urlString)
+}
+
+/// Opens a native directory picker and returns the chosen path, if any.
+@MainActor
+func pickDirectoryPath(title: String, initialPath: String? = nil) -> String? {
+    let panel = NSOpenPanel()
+    panel.title = title
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.canCreateDirectories = true
+    if let initialPath, !initialPath.isEmpty {
+        let expanded = (initialPath as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
+            panel.directoryURL = URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+    }
+    return panel.runModal() == .OK ? panel.url?.path : nil
+}
+
+/// Modal sheet to create or edit a meeting folder and its optional T3 Code project mapping.
+struct FolderEditorSheet: View {
+    let heading: String
+    let confirmLabel: String
+    @State private var name: String
+    @State private var t3Project: String
+    let onCancel: () -> Void
+    let onSave: (String, String?) -> Void
+    @FocusState private var nameFocused: Bool
+
+    init(
+        heading: String,
+        confirmLabel: String,
+        initialName: String = "",
+        initialProject: String = "",
+        onCancel: @escaping () -> Void,
+        onSave: @escaping (String, String?) -> Void
+    ) {
+        self.heading = heading
+        self.confirmLabel = confirmLabel
+        _name = State(initialValue: initialName)
+        _t3Project = State(initialValue: initialProject)
+        self.onCancel = onCancel
+        self.onSave = onSave
+    }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(heading)
+                .font(Theme.serifTitle(20))
+                .foregroundStyle(Theme.ink)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Folder name")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Theme.inkSecondary)
+                TextField("e.g. Glide, FAOS, Personal", text: $name)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(Theme.ink)
+                    .focused($nameFocused)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7.5)
+                    .background(Theme.elevatedMuted, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Theme.hairlineStrong, lineWidth: 1)
+                    )
+                    .onSubmit { if canSave { submit() } }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("T3 Code project (optional)")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Theme.inkSecondary)
+                HStack(spacing: 8) {
+                    TextField("Leave blank to use default project", text: $t3Project)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Theme.elevatedMuted, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Theme.hairlineStrong, lineWidth: 1)
+                        )
+                    Button("Choose…") {
+                        if let path = pickDirectoryPath(title: "Choose T3 Code Project Folder", initialPath: t3Project) {
+                            t3Project = path
+                        }
+                    }
+                    .buttonStyle(EditorialSecondaryButtonStyle())
+                }
+                Text("Meetings in this folder open new T3 Code threads in this project directory.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.inkTertiary)
+            }
+
+            HStack {
+                if !t3Project.isEmpty {
+                    Button("Use Default") { t3Project = "" }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.inkSecondary)
+                }
+                Spacer()
+                Button("Cancel") { onCancel() }
+                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                Button(confirmLabel) { submit() }
+                    .buttonStyle(EditorialPrimaryButtonStyle())
+                    .disabled(!canSave)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(.top, 4)
+        }
+        .padding(22)
+        .frame(width: 440)
+        .background(Theme.canvas)
+        .onAppear { nameFocused = true }
+    }
+
+    private func submit() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+        let trimmedProject = t3Project.trimmingCharacters(in: .whitespacesAndNewlines)
+        onSave(trimmedName, trimmedProject.isEmpty ? nil : trimmedProject)
+    }
 }

@@ -309,6 +309,11 @@ private enum DestinationFocusItem: Hashable {
     case googleClientID
     case googleClientSecret
     case googleUseSharedClient
+    case t3DefaultProjectChoose
+    case t3DefaultProjectReset
+    case t3NewFolder
+    case t3FolderEdit(String)
+    case t3FolderDelete(String)
 }
 
 private enum DestinationTextField: Hashable {
@@ -327,6 +332,18 @@ private enum DestinationTextField: Hashable {
         case .gdocsFolder: return .gdocsFolder
         case .googleClientID: return .googleClientID
         case .googleClientSecret: return .googleClientSecret
+        }
+    }
+}
+
+private enum T3FolderSheetMode: Identifiable {
+    case create
+    case edit(MeetingFolder)
+
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case .edit(let f): return "edit-\(f.id)"
         }
     }
 }
@@ -350,6 +367,9 @@ private struct IntegrationsSettings: View {
     @State private var loadingDatabases = false
     @State private var showNotionAdvanced = false
     @State private var showGoogleAdvanced = false
+    @State private var t3DefaultProject = "~/.t3/scratch"
+    @State private var t3FolderSheet: T3FolderSheetMode?
+    @State private var folderToDelete: MeetingFolder?
     @State private var toast: (text: String, isError: Bool)?
     @State private var toastTask: Task<Void, Never>?
     @State private var focusedItem: DestinationFocusItem?
@@ -360,6 +380,16 @@ private struct IntegrationsSettings: View {
 
         for integ in state.integrations?.outputs ?? [] {
             items.append(.autoSave(integ.key))
+        }
+
+        items.append(.t3NewFolder)
+        if !isDefaultScratchProject(t3DefaultProject) {
+            items.append(.t3DefaultProjectReset)
+        }
+        items.append(.t3DefaultProjectChoose)
+        for folder in state.folders {
+            items.append(.t3FolderEdit(folder.id))
+            items.append(.t3FolderDelete(folder.id))
         }
 
         let notion = state.integrations?.notion
@@ -404,6 +434,7 @@ private struct IntegrationsSettings: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         autoSaveCard
+                        t3CodeCard
                         notionCard
                         googleCard
                     }
@@ -446,7 +477,49 @@ private struct IntegrationsSettings: View {
         }
         .task {
             await state.refreshIntegrations()
+            await state.refreshFolders()
             await loadSavedFields()
+        }
+        .sheet(item: $t3FolderSheet) { mode in
+            switch mode {
+            case .create:
+                FolderEditorSheet(
+                    heading: "New Folder",
+                    confirmLabel: "Create",
+                    onCancel: { t3FolderSheet = nil },
+                    onSave: { name, project in
+                        t3FolderSheet = nil
+                        state.createFolder(name: name, t3Project: project)
+                    }
+                )
+            case .edit(let folder):
+                FolderEditorSheet(
+                    heading: "Edit Folder",
+                    confirmLabel: "Save",
+                    initialName: folder.name,
+                    initialProject: folder.t3Project ?? "",
+                    onCancel: { t3FolderSheet = nil },
+                    onSave: { name, project in
+                        t3FolderSheet = nil
+                        state.updateFolder(folder.id, name: name, t3Project: project)
+                    }
+                )
+            }
+        }
+        .confirmationDialog(
+            "Delete folder “\(folderToDelete?.name ?? "")”?",
+            isPresented: Binding(
+                get: { folderToDelete != nil },
+                set: { if !$0 { folderToDelete = nil } }
+            )
+        ) {
+            Button("Delete Folder", role: .destructive) {
+                if let f = folderToDelete { state.deleteFolder(f.id) }
+                folderToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { folderToDelete = nil }
+        } message: {
+            Text("Meetings in this folder are kept and moved to Unfiled.")
         }
         .onChange(of: state.integrationsChanges) {
             guard connecting, let google = state.integrations?.google, google.connecting != true else { return }
@@ -601,6 +674,25 @@ private struct IntegrationsSettings: View {
 
         case .googleUseSharedClient:
             resetGoogleClient()
+
+        case .t3DefaultProjectChoose:
+            chooseT3DefaultProject()
+
+        case .t3DefaultProjectReset:
+            resetT3DefaultProject()
+
+        case .t3NewFolder:
+            t3FolderSheet = .create
+
+        case .t3FolderEdit(let id):
+            if let f = state.folders.first(where: { $0.id == id }) {
+                t3FolderSheet = .edit(f)
+            }
+
+        case .t3FolderDelete(let id):
+            if let f = state.folders.first(where: { $0.id == id }) {
+                folderToDelete = f
+            }
         }
     }
 
@@ -698,6 +790,121 @@ private struct IntegrationsSettings: View {
                     .settingsRowFocus(focusedItem == item)
                     .padding(.horizontal, -8)
                     .id(item)
+                }
+            }
+        }
+        .padding(16)
+        .editorialCard()
+    }
+
+    // MARK: T3 Code & Folders card
+
+    private var t3CodeCard: some View {
+        let available = state.integrations?.t3code?.available == true
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                serviceIcon(for: "t3code")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("T3 Code & Folders")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                    statusBadge(available ? "CLI ready" : "CLI not found", ok: available)
+                }
+                Spacer()
+                Button("+ New Folder") {
+                    t3FolderSheet = .create
+                }
+                .buttonStyle(EditorialSecondaryButtonStyle())
+                .settingsCapsuleFocus(focusedItem == .t3NewFolder)
+                .id(DestinationFocusItem.t3NewFolder)
+            }
+
+            Divider().overlay(Theme.hairline)
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Default project")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                    Text(isDefaultScratchProject(t3DefaultProject)
+                         ? "No project (Scratch) — used when a meeting has no folder mapping."
+                         : t3DefaultProject)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                if !isDefaultScratchProject(t3DefaultProject) {
+                    Button("Reset") { resetT3DefaultProject() }
+                        .buttonStyle(EditorialSecondaryButtonStyle())
+                        .settingsCapsuleFocus(focusedItem == .t3DefaultProjectReset)
+                        .id(DestinationFocusItem.t3DefaultProjectReset)
+                }
+                Button("Choose…") { chooseT3DefaultProject() }
+                    .buttonStyle(EditorialSecondaryButtonStyle())
+                    .settingsCapsuleFocus(focusedItem == .t3DefaultProjectChoose)
+                    .id(DestinationFocusItem.t3DefaultProjectChoose)
+            }
+
+            Divider().overlay(Theme.hairline)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Meeting folders")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.inkSecondary)
+
+                if state.folders.isEmpty {
+                    Text("Create folders to group meetings by project or topic, and map each folder to a T3 Code project directory.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.inkTertiary)
+                        .padding(.vertical, 2)
+                } else {
+                    VStack(spacing: 2) {
+                        ForEach(Array(state.folders.enumerated()), id: \.element.id) { idx, folder in
+                            if idx > 0 { Divider().overlay(Theme.hairline) }
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder.fill")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.vermilion)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 6) {
+                                        Text(folder.name)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(Theme.ink)
+                                        if let count = folder.meetingCount, count > 0 {
+                                            Text("\(count)")
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(Theme.inkTertiary)
+                                        }
+                                    }
+                                    Text(folder.t3Project.map { "→ \($0)" } ?? "→ Default project (\(shortProjectName(t3DefaultProject)))")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(Theme.inkSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer()
+                                Button("Edit") { t3FolderSheet = .edit(folder) }
+                                    .buttonStyle(EditorialSecondaryButtonStyle())
+                                    .settingsCapsuleFocus(focusedItem == .t3FolderEdit(folder.id))
+                                    .id(DestinationFocusItem.t3FolderEdit(folder.id))
+                                Button {
+                                    folderToDelete = folder
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Theme.inkTertiary)
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.plain)
+                                .settingsRowFocus(focusedItem == .t3FolderDelete(folder.id), cornerRadius: 6)
+                                .help("Delete folder")
+                                .id(DestinationFocusItem.t3FolderDelete(folder.id))
+                            }
+                            .padding(.vertical, 5)
+                        }
+                    }
                 }
             }
         }
@@ -1052,6 +1259,7 @@ private struct IntegrationsSettings: View {
             case "notion": return ("book.pages", Theme.ink)
             case "gdocs": return ("doc.richtext", Color(nsColor: .systemBlue))
             case "gdrive": return ("externaldrive.badge.icloud", Theme.sage)
+            case "t3code": return ("sparkles", Theme.vermilion)
             default: return ("square.and.arrow.up", Theme.inkSecondary)
             }
         }()
@@ -1192,6 +1400,24 @@ private struct IntegrationsSettings: View {
         save(["google": ["client_id": NSNull(), "client_secret": NSNull()]])
     }
 
+    private func isDefaultScratchProject(_ path: String) -> Bool {
+        let p = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        return p.isEmpty || p == "~/.t3/scratch" || p.hasSuffix("/.t3/scratch")
+    }
+
+    private func chooseT3DefaultProject() {
+        guard let path = pickDirectoryPath(title: "Choose Default T3 Code Project", initialPath: t3DefaultProject) else {
+            return
+        }
+        t3DefaultProject = path
+        save(["t3code": ["default_project": path]])
+    }
+
+    private func resetT3DefaultProject() {
+        t3DefaultProject = "~/.t3/scratch"
+        save(["t3code": ["default_project": "~/.t3/scratch"]])
+    }
+
     private static func sameNotionID(_ a: String, _ b: String) -> Bool {
         a.replacingOccurrences(of: "-", with: "") == b.replacingOccurrences(of: "-", with: "")
     }
@@ -1277,6 +1503,8 @@ private struct IntegrationsSettings: View {
         gdriveFolder = value("outputs", "gdrive", "folder_id")
         gdocsFolder = value("outputs", "gdocs", "folder_id")
         googleClientID = value("google", "client_id")
+        let savedT3Default = value("t3code", "default_project")
+        t3DefaultProject = savedT3Default.isEmpty ? "~/.t3/scratch" : savedT3Default
         let drive = (config["outputs"] as? [String: Any])?["gdrive"] as? [String: Any] ?? [:]
         driveSummary = drive["summary"] as? Bool ?? true
         driveTranscript = drive["transcript"] as? Bool ?? true

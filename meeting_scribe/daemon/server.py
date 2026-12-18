@@ -27,6 +27,7 @@ from .. import config as config_mod
 from .. import live as live_mod
 from .. import process as process_mod
 from .. import recorder
+from ..integrations import t3code as t3code_mod
 from ..outputs import Note, REGISTRY, write_one
 from ..recorder import HELPER_BIN
 from . import DAEMON_VERSION
@@ -337,6 +338,21 @@ class ReprocessBody(BaseModel):
 class MeetingPatch(BaseModel):
     title: str | None = None
     summary_md: str | None = None
+    folder_id: str | None = None
+
+
+class FolderCreate(BaseModel):
+    name: str
+    t3_project: str | None = None
+
+
+class FolderPatch(BaseModel):
+    name: str | None = None
+    t3_project: str | None = None
+
+
+class T3CodeBody(BaseModel):
+    project: str | None = None
 
 
 @api.get("/v1/status")
@@ -421,8 +437,9 @@ def _stop():
 
 
 @api.get("/v1/meetings")
-def list_meetings(limit: int = 100, offset: int = 0, q: str | None = None):
-    return {"meetings": [meeting_public(m) for m in DB.list_meetings(limit, offset, q)]}
+def list_meetings(limit: int = 100, offset: int = 0, q: str | None = None,
+                  folder_id: str | None = None):
+    return {"meetings": [meeting_public(m) for m in DB.list_meetings(limit, offset, q, folder_id)]}
 
 
 @api.get("/v1/meetings/{meeting_id}")
@@ -444,11 +461,88 @@ def patch_meeting(meeting_id: str, body: MeetingPatch):
         fields["title_edited"] = 1 if fields["title"] else 0
     if "summary_md" in fields:
         fields["summary_edited"] = 1
+    folder_changed = False
+    if "folder_id" in fields:
+        fid = (fields["folder_id"] or "").strip() or None
+        if fid is not None and DB.get_folder(fid) is None:
+            raise HTTPException(status_code=404, detail="unknown folder")
+        fields["folder_id"] = fid
+        folder_changed = True
     if not fields:
         raise HTTPException(status_code=400, detail="nothing to update")
     DB.update_meeting(meeting_id, **fields)
     BUS.publish("meeting_updated", meeting_id=meeting_id, status=m["status"])
+    if folder_changed:
+        BUS.publish("folders_changed")
     return {"meeting": meeting_public(DB.get_meeting(meeting_id))}
+
+
+@api.get("/v1/folders")
+def list_folders():
+    return {"folders": DB.list_folders()}
+
+
+@api.post("/v1/folders")
+def create_folder(body: FolderCreate):
+    try:
+        folder = DB.create_folder(body.name, t3_project=body.t3_project)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    BUS.publish("folders_changed")
+    return {"folder": folder}
+
+
+@api.patch("/v1/folders/{folder_id}")
+def patch_folder(folder_id: str, body: FolderPatch):
+    fields = body.model_dump(exclude_unset=True)
+    if not fields:
+        raise HTTPException(status_code=400, detail="nothing to update")
+    try:
+        folder = DB.update_folder(folder_id, **fields)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if folder is None:
+        raise HTTPException(status_code=404, detail="unknown folder")
+    BUS.publish("folders_changed")
+    return {"folder": folder}
+
+
+@api.delete("/v1/folders/{folder_id}")
+def delete_folder(folder_id: str):
+    if not DB.delete_folder(folder_id):
+        raise HTTPException(status_code=404, detail="unknown folder")
+    BUS.publish("folders_changed")
+    BUS.publish("meeting_updated", meeting_id="*", status="folder_deleted")
+    return {"ok": True}
+
+
+@api.post("/v1/meetings/{meeting_id}/t3code")
+def post_t3code(meeting_id: str, body: T3CodeBody | None = None):
+    m = DB.get_meeting(meeting_id)
+    if m is None:
+        raise HTTPException(status_code=404, detail="unknown meeting")
+    transcript = _read_optional(m.get("transcript_path"))
+    user_notes = _read_optional(m.get("notes_path"))
+    if not ((transcript and transcript.strip()) or (m.get("summary_md") and m["summary_md"].strip())):
+        raise HTTPException(status_code=409,
+                            detail="meeting has no transcript or action items yet — process it first")
+    folder = DB.get_folder(m["folder_id"]) if m.get("folder_id") else None
+    override = body.project if body else None
+    try:
+        result = t3code_mod.start_thread(
+            cfg(), m, transcript=transcript, user_notes=user_notes,
+            folder=folder, project_override=override,
+        )
+    except t3code_mod.T3CodeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    DB.add_output(
+        meeting_id, "t3code", True, result.get("url"),
+        detail=f"project: {result.get('project', '')}",
+    )
+    BUS.publish("output_pushed", meeting_id=meeting_id, target="t3code",
+                ok=True, url=result.get("url"), detail=result.get("project", ""))
+    BUS.publish("meeting_updated", meeting_id=meeting_id, status=m["status"])
+    return {"ok": True, **result}
 
 
 @api.put("/v1/meetings/{meeting_id}/notes")
@@ -597,7 +691,8 @@ def get_integrations():
             "notion": {"connected": bool(c.notion_token),
                        "workspace_name": c.get("outputs", "notion", "workspace_name", default="") or "",
                        "database_id": c.get("outputs", "notion", "database_id", default="") or "",
-                       "oauth_available": bool(c.notion_broker_url)}}
+                       "oauth_available": bool(c.notion_broker_url)},
+            "t3code": t3code_mod.status(c)}
 
 
 @api.post("/v1/integrations/google/connect")

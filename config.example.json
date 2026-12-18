@@ -64,6 +64,11 @@
     "client_secret": "",
     "token_path": "~/.config/meeting-scribe/google_token.json"
   },
+  "t3code": {
+    "cli": "~/.t3/bin/t3",
+    "default_project": "~/.t3/scratch",
+    "prompt": ""
+  },
   "daemon": {
     "host": "127.0.0.1",
     "port": 48237

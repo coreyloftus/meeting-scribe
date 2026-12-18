@@ -114,6 +114,14 @@ struct AppCommands: Commands {
 
             Divider()
 
+            Button("Send to T3 Code") {
+                if let m = state.detail { state.sendToT3Code(m) }
+            }
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(!(state.detail?.canSendToT3 ?? false) || state.sendingToT3MeetingID != nil)
+
+            Divider()
+
             Button("Edit Summary or Notes") { state.editTriggerNonce += 1 }
                 .keyboardShortcut("e", modifiers: .command)
                 .disabled(state.detail == nil)
