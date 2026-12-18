@@ -144,6 +144,29 @@ struct EditorialSecondaryButtonStyle: ButtonStyle {
     }
 }
 
+/// Compact icon-only capsule button for low-chrome toolbars and headers (pair with `.help(...)`).
+struct EditorialIconButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
+    var size: CGSize = CGSize(width: 28, height: 26)
+    var tint: Color? = nil
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(isEnabled ? (tint ?? Theme.inkSecondary) : Theme.inkTertiary)
+            .frame(width: size.width, height: size.height)
+            .background(
+                Capsule().fill(configuration.isPressed ? Theme.activeRow
+                               : hovering ? Theme.elevatedMuted : Theme.elevated)
+            )
+            .overlay(Capsule().strokeBorder(Theme.hairlineStrong, lineWidth: 1))
+            .opacity(isEnabled ? 1 : 0.45)
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .onHover { hovering = $0 }
+    }
+}
+
 // MARK: - Recording & live indicators
 
 /// Vermilion dot that breathes while recording; still when Reduce Motion is on.
