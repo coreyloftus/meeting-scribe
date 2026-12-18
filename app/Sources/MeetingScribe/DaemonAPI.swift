@@ -47,6 +47,7 @@ struct Meeting: Codable, Equatable, Identifiable {
     var summaryMd: String?
     var summaryEdited: Int?    // 1 = the user edited the summary
     var error: String?
+    var folderId: String?
     var outputs: [OutputRow]?
     var transcript: String?    // detail endpoint only
     var userNotes: String?     // detail endpoint only
@@ -55,6 +56,25 @@ struct Meeting: Codable, Equatable, Identifiable {
     var isProcessing: Bool {
         ["queued", "transcribing", "summarizing", "writing_outputs"].contains(status)
     }
+    var canSendToT3: Bool {
+        !isProcessing && (!(transcript ?? "").isEmpty || !(summaryMd ?? "").isEmpty)
+    }
+}
+
+struct MeetingFolder: Codable, Equatable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var t3Project: String?
+    var meetingCount: Int?
+}
+
+struct T3CodeLaunchResult: Codable, Equatable {
+    var threadId: String
+    var projectId: String?
+    var project: String
+    var title: String?
+    var url: String?
+    var appUrl: String?
 }
 
 struct IntegrationInfo: Codable, Equatable, Identifiable {
@@ -78,9 +98,15 @@ struct IntegrationsResponse: Codable, Equatable {
         var databaseId: String
         var oauthAvailable: Bool
     }
+    struct T3CodeInfo: Codable, Equatable {
+        var available: Bool
+        var cli: String
+        var defaultProject: String
+    }
     var outputs: [IntegrationInfo]
     var google: GoogleInfo
     var notion: NotionInfo
+    var t3code: T3CodeInfo?
 }
 
 struct NotionDatabase: Codable, Equatable, Identifiable, Hashable {
@@ -251,6 +277,47 @@ struct DaemonClient {
         if let title { body["title"] = title }
         if let summaryMd { body["summary_md"] = summaryMd }
         _ = try await request("PATCH", "v1/meetings/\(id)", body: body)
+    }
+
+    func setMeetingFolder(_ id: String, folderID: String?) async throws {
+        let value: Any = folderID ?? NSNull()
+        _ = try await request("PATCH", "v1/meetings/\(id)", body: ["folder_id": value])
+    }
+
+    struct FoldersEnvelope: Codable { var folders: [MeetingFolder] }
+    func folders() async throws -> [MeetingFolder] {
+        try await get("v1/folders", as: FoldersEnvelope.self).folders
+    }
+
+    struct FolderEnvelope: Codable { var folder: MeetingFolder }
+    func createFolder(name: String, t3Project: String?) async throws -> MeetingFolder {
+        var body: [String: Any] = ["name": name]
+        if let p = t3Project, !p.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["t3_project"] = p
+        }
+        let data = try await request("POST", "v1/folders", body: body)
+        return try Self.decoder.decode(FolderEnvelope.self, from: data).folder
+    }
+
+    func updateFolder(_ id: String, name: String? = nil, t3Project: String?? = nil) async throws -> MeetingFolder {
+        var body: [String: Any] = [:]
+        if let name { body["name"] = name }
+        if let t3Project {
+            body["t3_project"] = t3Project ?? NSNull()
+        }
+        let data = try await request("PATCH", "v1/folders/\(id)", body: body)
+        return try Self.decoder.decode(FolderEnvelope.self, from: data).folder
+    }
+
+    func deleteFolder(_ id: String) async throws {
+        _ = try await request("DELETE", "v1/folders/\(id)")
+    }
+
+    func sendToT3Code(_ meetingID: String, project: String? = nil) async throws -> T3CodeLaunchResult {
+        var body: [String: Any] = [:]
+        if let project, !project.isEmpty { body["project"] = project }
+        let data = try await request("POST", "v1/meetings/\(meetingID)/t3code", body: body, timeout: 90)
+        return try Self.decoder.decode(T3CodeLaunchResult.self, from: data)
     }
 
     func saveSessionNotes(_ notes: String) async throws {

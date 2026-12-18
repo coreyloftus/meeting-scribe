@@ -31,7 +31,9 @@ final class AppState: ObservableObject {
     @Published var daemonUp = false
     @Published var status: DaemonStatus?
     @Published var meetings: [Meeting] = []
+    @Published var folders: [MeetingFolder] = []
     @Published var selectedMeetingID: String?
+    @Published var selectedFolderFilter: String? = nil   // nil = all, "__unfiled__", or folder id
     @Published var detail: Meeting?                 // full detail for selection
     @Published var integrations: IntegrationsResponse?
     @Published var integrationsChanges = 0          // bumps on each integrations_changed event
@@ -40,6 +42,7 @@ final class AppState: ObservableObject {
     @Published var lastError: String?
     @Published var searchQuery: String = ""
     @Published var stopping = false
+    @Published var sendingToT3MeetingID: String?
     @Published var liveTranscript: LiveTranscript?
     @Published var activeDetailTab: DetailTab = .summary
     @Published var activeSettingsTab: SettingsTab = .destinations
@@ -99,6 +102,7 @@ final class AppState: ObservableObject {
                     await self.refreshStatus()
                     guard self.daemonUp else { continue }
                     await self.refreshMeetings()
+                    await self.refreshFolders()
                     await self.refreshDetail()
                     await self.refreshLiveTranscript()
                     self.startEventStream()
@@ -119,6 +123,7 @@ final class AppState: ObservableObject {
                 daemonUp = true
                 lastError = nil
                 await refreshMeetings()
+                await refreshFolders()
                 await refreshIntegrations()
                 startEventStream()
             } catch {
@@ -182,9 +187,16 @@ final class AppState: ObservableObject {
         case "meeting_updated", "output_pushed":
             Task {
                 await refreshMeetings()
-                if let mid = e.data["meeting_id"] as? String, mid == selectedMeetingID {
+                let mid = e.data["meeting_id"] as? String
+                if mid == "*" || (mid != nil && mid == selectedMeetingID) {
                     await refreshDetail()
                 }
+            }
+        case "folders_changed":
+            Task {
+                await refreshFolders()
+                await refreshMeetings()
+                await refreshDetail()
             }
         case "integrations_changed":
             Task {
@@ -220,6 +232,17 @@ final class AppState: ObservableObject {
                 hasAutoSelectedInitial = true
                 selectedMeetingID = first.id
                 await refreshDetail()
+            }
+        }
+    }
+
+    func refreshFolders() async {
+        guard let c = client else { return }
+        if let list = try? await c.folders() {
+            folders = list
+            if let filter = selectedFolderFilter, filter != "__unfiled__",
+               !list.contains(where: { $0.id == filter }) {
+                selectedFolderFilter = nil
             }
         }
     }
@@ -343,6 +366,86 @@ final class AppState: ObservableObject {
         }
     }
 
+    func folder(for meeting: Meeting) -> MeetingFolder? {
+        guard let fid = meeting.folderId else { return nil }
+        return folders.first { $0.id == fid }
+    }
+
+    func t3ProjectLabel(for meeting: Meeting) -> String {
+        if let p = folder(for: meeting)?.t3Project, !p.isEmpty {
+            return shortProjectName(p)
+        }
+        return shortProjectName(integrations?.t3code?.defaultProject)
+    }
+
+    func createFolder(name: String, t3Project: String?, assignToMeetingID: String? = nil) {
+        run("create folder") { [self] in
+            guard let folder = try await client?.createFolder(name: name, t3Project: t3Project) else { return }
+            if let mid = assignToMeetingID {
+                try await client?.setMeetingFolder(mid, folderID: folder.id)
+                await refreshDetail()
+            }
+            await refreshFolders()
+            showToast(assignToMeetingID != nil ? "Moved to \(folder.name)" : "Created \(folder.name)")
+        }
+    }
+
+    func updateFolder(_ id: String, name: String, t3Project: String?) {
+        run("update folder") { [self] in
+            _ = try await client?.updateFolder(id, name: name, t3Project: .some(t3Project))
+            await refreshFolders()
+            showToast("Updated \(name)")
+        }
+    }
+
+    func deleteFolder(_ id: String) {
+        run("delete folder") { [self] in
+            try await client?.deleteFolder(id)
+            if selectedFolderFilter == id { selectedFolderFilter = nil }
+            await refreshFolders()
+            await refreshDetail()
+            showToast("Deleted folder")
+        }
+    }
+
+    func setMeetingFolder(_ meetingID: String, folderID: String?) {
+        run("move to folder") { [self] in
+            try await client?.setMeetingFolder(meetingID, folderID: folderID)
+            await refreshFolders()
+            await refreshDetail()
+            if let fid = folderID, let f = folders.first(where: { $0.id == fid }) {
+                showToast("Moved to \(f.name)")
+            } else {
+                showToast("Removed from folder")
+            }
+        }
+    }
+
+    func openT3CodeURL(_ urlString: String) {
+        guard let url = t3AppURL(from: urlString) ?? URL(string: urlString) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func sendToT3Code(_ meeting: Meeting, projectOverride: String? = nil) {
+        guard sendingToT3MeetingID == nil else { return }
+        sendingToT3MeetingID = meeting.id
+        Task {
+            defer { sendingToT3MeetingID = nil }
+            do {
+                guard let result = try await client?.sendToT3Code(meeting.id, project: projectOverride) else { return }
+                lastError = nil
+                await refreshMeetings()
+                await refreshDetail()
+                if let target = result.appUrl ?? result.url {
+                    openT3CodeURL(target)
+                }
+                showToast("Opened in T3 Code (\(shortProjectName(result.project)))")
+            } catch {
+                lastError = "Send to T3 Code: \(error.localizedDescription)"
+            }
+        }
+    }
+
     func revealInFinder(_ meeting: Meeting) {
         guard let base = meeting.basePath else { return }
         let dir = (base as NSString).deletingLastPathComponent
@@ -360,16 +463,23 @@ final class AppState: ObservableObject {
     // MARK: Navigation & copy helpers
 
     func visibleMeetings(for filter: SidebarFilter? = nil) -> [Meeting] {
+        let folderScoped: [Meeting] = {
+            guard let f = selectedFolderFilter else { return meetings }
+            if f == "__unfiled__" { return meetings.filter { $0.folderId == nil } }
+            return meetings.filter { $0.folderId == f }
+        }()
         switch filter ?? sidebarFilter {
         case .all:
-            return meetings
+            return folderScoped
         case .unsynced:
-            return meetings.filter { m in
-                let cloud = (m.outputs ?? []).filter { $0.status == "ok" && $0.target != "markdown" }
+            return folderScoped.filter { m in
+                let cloud = (m.outputs ?? []).filter {
+                    $0.status == "ok" && $0.target != "markdown" && $0.target != "t3code"
+                }
                 return m.status == "done" && cloud.isEmpty
             }
         case .failed:
-            return meetings.filter { m in
+            return folderScoped.filter { m in
                 m.status == "failed" || (m.outputs ?? []).contains { $0.status == "failed" }
             }
         }

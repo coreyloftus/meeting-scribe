@@ -83,7 +83,10 @@ struct MainWindow: View {
         }
         .onAppear { installKeyMonitor() }
         .onDisappear { removeKeyMonitor() }
-        .task { await state.refreshMeetings() }
+        .task {
+            await state.refreshMeetings()
+            await state.refreshFolders()
+        }
     }
 
     private func installKeyMonitor() {
@@ -306,15 +309,30 @@ struct EmptyMeetingState: View {
 
 // MARK: - Sidebar
 
+private enum FolderSheetMode: Identifiable {
+    case create(assignToMeetingID: String?)
+    case edit(MeetingFolder)
+
+    var id: String {
+        switch self {
+        case .create(let mid): return "create-\(mid ?? "none")"
+        case .edit(let f): return "edit-\(f.id)"
+        }
+    }
+}
+
 struct MeetingListView: View {
     @EnvironmentObject var state: AppState
     @FocusState private var searchFocused: Bool
+    @State private var folderSheet: FolderSheetMode?
+    @State private var folderToDelete: MeetingFolder?
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
                 searchField
                 filterBar
+                folderBar
                 if !state.daemonUp {
                     daemonBanner
                 }
@@ -346,6 +364,9 @@ struct MeetingListView: View {
                                     ForEach(section.meetings) { m in
                                         MeetingRow(
                                             meeting: m,
+                                            folderName: state.selectedFolderFilter == nil
+                                                ? state.folder(for: m)?.name
+                                                : nil,
                                             isSelected: state.selectedMeetingID == m.id
                                                 || (state.isRecording && state.selectedMeetingID == nil
                                                     && m.id == state.recordingMeetingID)
@@ -354,6 +375,9 @@ struct MeetingListView: View {
                                         .contentShape(Rectangle())
                                         .onTapGesture {
                                             state.selectedMeetingID = m.id
+                                        }
+                                        .contextMenu {
+                                            meetingContextMenu(m)
                                         }
                                     }
                                 }
@@ -381,6 +405,47 @@ struct MeetingListView: View {
             if !(state.detail != nil && state.activeDetailTab == .transcript) {
                 searchFocused = true
             }
+        }
+        .sheet(item: $folderSheet) { mode in
+            switch mode {
+            case .create(let assignToID):
+                FolderEditorSheet(
+                    heading: "New Folder",
+                    confirmLabel: "Create",
+                    onCancel: { folderSheet = nil },
+                    onSave: { name, project in
+                        folderSheet = nil
+                        state.createFolder(name: name, t3Project: project, assignToMeetingID: assignToID)
+                    }
+                )
+            case .edit(let folder):
+                FolderEditorSheet(
+                    heading: "Edit Folder",
+                    confirmLabel: "Save",
+                    initialName: folder.name,
+                    initialProject: folder.t3Project ?? "",
+                    onCancel: { folderSheet = nil },
+                    onSave: { name, project in
+                        folderSheet = nil
+                        state.updateFolder(folder.id, name: name, t3Project: project)
+                    }
+                )
+            }
+        }
+        .confirmationDialog(
+            "Delete folder “\(folderToDelete?.name ?? "")”?",
+            isPresented: Binding(
+                get: { folderToDelete != nil },
+                set: { if !$0 { folderToDelete = nil } }
+            )
+        ) {
+            Button("Delete Folder", role: .destructive) {
+                if let f = folderToDelete { state.deleteFolder(f.id) }
+                folderToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { folderToDelete = nil }
+        } message: {
+            Text("Meetings in this folder are kept and moved to Unfiled.")
         }
     }
 
@@ -456,6 +521,145 @@ struct MeetingListView: View {
         }
     }
 
+    private var folderBar: some View {
+        HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    if !state.folders.isEmpty {
+                        folderChip(label: "All Folders", count: nil, icon: "folder", selected: state.selectedFolderFilter == nil) {
+                            withAnimation(.easeOut(duration: 0.14)) { state.selectedFolderFilter = nil }
+                        }
+                        ForEach(state.folders) { folder in
+                            let selected = state.selectedFolderFilter == folder.id
+                            folderChip(
+                                label: folder.name,
+                                count: folder.meetingCount,
+                                icon: nil,
+                                selected: selected
+                            ) {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    state.selectedFolderFilter = selected ? nil : folder.id
+                                }
+                            }
+                            .help(folder.t3Project.map { "T3 Code project: \(shortProjectName($0))" }
+                                  ?? "Uses default T3 Code project")
+                            .contextMenu {
+                                Button("Edit Folder…") { folderSheet = .edit(folder) }
+                                Divider()
+                                Button("Delete Folder…", role: .destructive) { folderToDelete = folder }
+                            }
+                        }
+                        let unfiledCount = state.meetings.filter { $0.folderId == nil }.count
+                        if unfiledCount > 0 {
+                            let selected = state.selectedFolderFilter == "__unfiled__"
+                            folderChip(label: "Unfiled", count: unfiledCount, icon: nil, selected: selected) {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    state.selectedFolderFilter = selected ? nil : "__unfiled__"
+                                }
+                            }
+                        }
+                    } else {
+                        Button {
+                            folderSheet = .create(assignToMeetingID: nil)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "folder.badge.plus")
+                                    .font(.system(size: 10.5))
+                                Text("New Folder")
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.inkSecondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Theme.elevatedMuted.opacity(0.7)))
+                            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Group meetings by project or topic and map each folder to a T3 Code project")
+                    }
+                }
+            }
+
+            if !state.folders.isEmpty {
+                Button {
+                    folderSheet = .create(assignToMeetingID: nil)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Theme.inkSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(Theme.elevatedMuted, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("New folder")
+            }
+        }
+    }
+
+    private func folderChip(label: String, count: Int?, icon: String?, selected: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 9.5))
+                }
+                Text(label)
+                    .lineLimit(1)
+                if let count, count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(selected ? Theme.vermilion : Theme.inkTertiary)
+                }
+            }
+            .font(.system(size: 11, weight: selected ? .semibold : .medium))
+            .foregroundStyle(selected ? Theme.ink : Theme.inkSecondary)
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 3.5)
+            .background(Capsule().fill(selected ? Theme.elevated : Color.clear))
+            .overlay(
+                Capsule().strokeBorder(selected ? Theme.vermilion.opacity(0.45) : Theme.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func meetingContextMenu(_ m: Meeting) -> some View {
+        Menu("Move to Folder") {
+            ForEach(state.folders) { folder in
+                Button {
+                    state.setMeetingFolder(m.id, folderID: folder.id)
+                } label: {
+                    if m.folderId == folder.id {
+                        Label(folder.name, systemImage: "checkmark")
+                    } else {
+                        Text(folder.name)
+                    }
+                }
+            }
+            if m.folderId != nil {
+                Divider()
+                Button("Remove from Folder") {
+                    state.setMeetingFolder(m.id, folderID: nil)
+                }
+            }
+            Divider()
+            Button("New Folder…") {
+                folderSheet = .create(assignToMeetingID: m.id)
+            }
+        }
+        if m.summaryMd != nil || m.status == "done" {
+            Divider()
+            Button("Send to T3 Code (\(state.t3ProjectLabel(for: m)))") {
+                state.sendToT3Code(m)
+            }
+            .disabled(state.sendingToT3MeetingID != nil)
+        }
+    }
+
     private var daemonBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -519,6 +723,7 @@ struct MeetingListView: View {
 
     private var emptyListMessage: String {
         if !state.searchQuery.isEmpty { return "No matching meetings." }
+        if state.selectedFolderFilter != nil { return "No meetings in this folder." }
         switch state.sidebarFilter {
         case .all: return "No meetings recorded yet."
         case .unsynced: return "Everything is synced."
@@ -547,6 +752,7 @@ struct MeetingListView: View {
 
 struct MeetingRow: View {
     let meeting: Meeting
+    var folderName: String? = nil
     let isSelected: Bool
     @State private var hovering = false
 
@@ -582,6 +788,12 @@ struct MeetingRow: View {
                     if let sec = meeting.durationSec {
                         Text("·")
                         Text(durationText(sec))
+                    }
+                    if let folderName {
+                        Text("·")
+                        Text(folderName)
+                            .lineLimit(1)
+                            .foregroundStyle(Theme.inkSecondary)
                     }
                     Spacer(minLength: 4)
                     if !syncedTargets.isEmpty {
@@ -893,6 +1105,7 @@ struct MeetingDetailView: View {
     @State private var confirmDelete = false
     @State private var confirmReprocess = false
     @State private var reprocessReusesTranscript = false
+    @State private var showNewFolderSheet = false
 
     var body: some View {
         if let m = state.detail {
@@ -968,6 +1181,17 @@ struct MeetingDetailView: View {
             } message: {
                 Text("This writes a new summary over the one you edited.")
             }
+            .sheet(isPresented: $showNewFolderSheet) {
+                FolderEditorSheet(
+                    heading: "New Folder",
+                    confirmLabel: "Create & Move",
+                    onCancel: { showNewFolderSheet = false },
+                    onSave: { name, project in
+                        showNewFolderSheet = false
+                        state.createFolder(name: name, t3Project: project, assignToMeetingID: m.id)
+                    }
+                )
+            }
         }
     }
 
@@ -1013,6 +1237,27 @@ struct MeetingDetailView: View {
 
             Spacer()
 
+            let sendingThis = state.sendingToT3MeetingID == m.id
+            let targetProjectLabel = state.t3ProjectLabel(for: m)
+            Button {
+                state.sendToT3Code(m)
+            } label: {
+                HStack(spacing: 5) {
+                    if sendingThis {
+                        ProgressView().controlSize(.mini)
+                        Text("Sending…")
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.vermilion)
+                        Text("Send to T3")
+                    }
+                }
+            }
+            .buttonStyle(EditorialSecondaryButtonStyle())
+            .disabled(!m.canSendToT3 || state.sendingToT3MeetingID != nil)
+            .help("Send transcript & action items to a new T3 Code thread (\(targetProjectLabel)) (⌘⇧T)")
+
             Button {
                 copyActiveTab()
             } label: {
@@ -1027,6 +1272,32 @@ struct MeetingDetailView: View {
             .help("Copy active tab (⌘⇧C or C)")
 
             Menu {
+                Button("Send to T3 Code (\(targetProjectLabel))") {
+                    state.sendToT3Code(m)
+                }
+                .disabled(!m.canSendToT3 || state.sendingToT3MeetingID != nil)
+                Menu("Send to T3 Code (Other Project)") {
+                    ForEach(state.folders.filter { !($0.t3Project ?? "").isEmpty }) { folder in
+                        if let proj = folder.t3Project {
+                            Button("\(folder.name) (\(shortProjectName(proj)))") {
+                                state.sendToT3Code(m, projectOverride: proj)
+                            }
+                        }
+                    }
+                    if state.folders.contains(where: { !($0.t3Project ?? "").isEmpty }) {
+                        Divider()
+                    }
+                    Button("No project (Scratch)") {
+                        state.sendToT3Code(m, projectOverride: "~/.t3/scratch")
+                    }
+                    Button("Choose Project Folder…") {
+                        if let path = pickDirectoryPath(title: "Choose T3 Code Project Folder") {
+                            state.sendToT3Code(m, projectOverride: path)
+                        }
+                    }
+                }
+                .disabled(!m.canSendToT3 || state.sendingToT3MeetingID != nil)
+                Divider()
                 Button("Rename…") {
                     titleDraft = m.displayTitle
                     titleEditing = true
@@ -1110,12 +1381,69 @@ struct MeetingDetailView: View {
                 if m.status != "done" {
                     Text(statusText(m.status)).chip()
                 }
+                folderPicker(m)
                 SyncInlineStrip(meeting: m)
                 Spacer(minLength: 0)
             }
             .font(.system(size: 12.5))
         }
         .padding(.bottom, 4)
+    }
+
+    private func folderPicker(_ m: Meeting) -> some View {
+        let current = state.folder(for: m)
+        return Menu {
+            ForEach(state.folders) { folder in
+                let suffix = folder.t3Project.map { " · \(shortProjectName($0))" } ?? ""
+                Button {
+                    state.setMeetingFolder(m.id, folderID: folder.id)
+                } label: {
+                    if current?.id == folder.id {
+                        Label("\(folder.name)\(suffix)", systemImage: "checkmark")
+                    } else {
+                        Text("\(folder.name)\(suffix)")
+                    }
+                }
+            }
+            if current != nil {
+                Divider()
+                Button("Remove from Folder") {
+                    state.setMeetingFolder(m.id, folderID: nil)
+                }
+            }
+            if !state.folders.isEmpty { Divider() }
+            Button("New Folder…") {
+                showNewFolderSheet = true
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: current != nil ? "folder.fill" : "folder")
+                    .font(.system(size: 10))
+                    .foregroundStyle(current != nil ? Theme.vermilion : Theme.inkTertiary)
+                Text(current?.name ?? "Folder")
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(Theme.inkTertiary)
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(current != nil ? Theme.ink : Theme.inkSecondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .background(current != nil ? Theme.vermilionSoft : Theme.elevatedMuted, in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    current != nil ? Theme.vermilion.opacity(0.28) : Theme.hairline,
+                    lineWidth: 1
+                )
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(current.map { f in
+            "Folder: \(f.name) · T3 Code project: \(state.t3ProjectLabel(for: m))"
+        } ?? "Assign this meeting to a folder (sets its T3 Code project)")
     }
 
     // MARK: Summary tab
@@ -1404,6 +1732,9 @@ struct SyncInlineStrip: View {
 
     var body: some View {
         HStack(spacing: 6) {
+            if let t3Row = latestRow(for: "t3code"), t3Row.status == "ok" {
+                t3CodeBadge(row: t3Row)
+            }
             ForEach(allIntegrations) { integ in
                 if let latest = latestRow(for: integ.key) {
                     syncedBadge(integ: integ, row: latest)
@@ -1443,6 +1774,39 @@ struct SyncInlineStrip: View {
                 .fixedSize()
                 .help("Send this meeting to another destination")
             }
+        }
+    }
+
+    @ViewBuilder
+    private func t3CodeBadge(row: OutputRow) -> some View {
+        if let urlStr = row.url, !urlStr.isEmpty {
+            Button {
+                state.openT3CodeURL(urlStr)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles").font(.system(size: 9.5, weight: .semibold))
+                    Text("T3 Code")
+                    Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Theme.sage)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .background(Theme.sageSoft, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Open linked thread in T3 Code (\(row.detail ?? ""))")
+        } else {
+            HStack(spacing: 4) {
+                Image(systemName: "sparkles").font(.system(size: 9.5, weight: .semibold))
+                Text("T3 Code")
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(Theme.sage)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .background(Theme.sageSoft, in: Capsule())
+            .help("Sent to T3 Code")
         }
     }
 
@@ -1803,6 +2167,33 @@ struct CommandPaletteOverlay: View {
         }
 
         if let m = state.detail {
+            if m.canSendToT3 {
+                list.append(PaletteEntry(
+                    id: "cmd-send-t3",
+                    title: "Send to T3 Code",
+                    subtitle: "\(rowTitle(m)) → \(state.t3ProjectLabel(for: m))",
+                    icon: "sparkles", shortcut: "⌘⇧T", category: "T3 Code",
+                    action: { state.sendToT3Code(m) }
+                ))
+            }
+            for folder in state.folders where folder.id != m.folderId {
+                list.append(PaletteEntry(
+                    id: "cmd-move-\(folder.id)",
+                    title: "Move to Folder: \(folder.name)",
+                    subtitle: folder.t3Project.map { "T3 project: \(shortProjectName($0))" },
+                    icon: "folder", shortcut: nil, category: "Folder",
+                    action: { state.setMeetingFolder(m.id, folderID: folder.id) }
+                ))
+            }
+            if m.folderId != nil {
+                list.append(PaletteEntry(
+                    id: "cmd-move-none",
+                    title: "Remove from Folder",
+                    subtitle: rowTitle(m),
+                    icon: "folder.badge.minus", shortcut: nil, category: "Folder",
+                    action: { state.setMeetingFolder(m.id, folderID: nil) }
+                ))
+            }
             if m.summaryMd != nil {
                 list.append(PaletteEntry(
                     id: "cmd-copy-actions", title: "Copy Action Items", subtitle: rowTitle(m),
@@ -2099,6 +2490,7 @@ struct ShortcutsHelpOverlay: View {
 
                     VStack(alignment: .leading, spacing: 14) {
                         shortcutGroup("Meeting & Copy", rows: [
+                            ("Send to T3 Code", ["⌘⇧T"]),
                             ("Copy Active View", ["⌘⇧C", "C"]),
                             ("Copy Action Items", ["⌘⇧A"]),
                             ("Copy Key Decisions", ["⌘⇧D"]),

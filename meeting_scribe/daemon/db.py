@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -19,6 +20,13 @@ STATUSES = ("recording", "recorded", "queued", "transcribing", "summarizing",
             "writing_outputs", "done", "failed")
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS folders (
+  id         TEXT PRIMARY KEY,
+  name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  t3_project TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meetings (
   id              TEXT PRIMARY KEY,      -- recording stamp, e.g. 2026-07-06_10-00-00
   base_path       TEXT NOT NULL,
@@ -37,6 +45,7 @@ CREATE TABLE IF NOT EXISTS meetings (
   summary_md      TEXT,
   warnings        TEXT,                  -- newline-joined capture warnings
   error           TEXT,
+  folder_id       TEXT REFERENCES folders(id) ON DELETE SET NULL,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL
 );
@@ -92,6 +101,13 @@ class Database:
             self._conn.execute(
                 "ALTER TABLE meetings ADD COLUMN summary_edited INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
+        if "folder_id" not in cols:
+            self._conn.execute(
+                "ALTER TABLE meetings ADD COLUMN folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL")
+            self._conn.commit()
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_meetings_folder ON meetings(folder_id)")
+        self._conn.commit()
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -130,13 +146,22 @@ class Database:
             row = self._conn.execute("SELECT * FROM meetings WHERE id=?", (id,)).fetchone()
         return dict(row) if row else None
 
-    def list_meetings(self, limit: int = 100, offset: int = 0, q: str | None = None) -> list[dict]:
+    def list_meetings(self, limit: int = 100, offset: int = 0, q: str | None = None,
+                      folder_id: str | None = None) -> list[dict]:
         sql = "SELECT * FROM meetings"
+        where: list[str] = []
         args: list = []
         if q:
-            sql += " WHERE title LIKE ? OR slug LIKE ? OR summary_md LIKE ? OR id LIKE ?"
+            where.append("(title LIKE ? OR slug LIKE ? OR summary_md LIKE ? OR id LIKE ?)")
             like = f"%{q}%"
             args += [like, like, like, like]
+        if folder_id == "__unfiled__":
+            where.append("folder_id IS NULL")
+        elif folder_id:
+            where.append("folder_id = ?")
+            args.append(folder_id)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY COALESCE(started_at, id) DESC LIMIT ? OFFSET ?"
         args += [limit, offset]
         with self._lock:
@@ -172,6 +197,80 @@ class Database:
                 "SELECT * FROM outputs WHERE meeting_id=? ORDER BY created_at DESC, id DESC",
                 (meeting_id,)).fetchall()
         return [dict(r) for r in rows]
+
+    # --- folders -------------------------------------------------------------
+
+    def list_folders(self) -> list[dict]:
+        sql = """
+            SELECT f.*, COUNT(m.id) AS meeting_count
+            FROM folders f
+            LEFT JOIN meetings m ON m.folder_id = f.id
+            GROUP BY f.id
+            ORDER BY LOWER(f.name) ASC
+        """
+        with self._lock:
+            rows = self._conn.execute(sql).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_folder(self, id: str) -> dict | None:
+        sql = """
+            SELECT f.*, COUNT(m.id) AS meeting_count
+            FROM folders f
+            LEFT JOIN meetings m ON m.folder_id = f.id
+            WHERE f.id = ?
+            GROUP BY f.id
+        """
+        with self._lock:
+            row = self._conn.execute(sql, (id,)).fetchone()
+        return dict(row) if row else None
+
+    def create_folder(self, name: str, t3_project: str | None = None) -> dict:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("folder name cannot be empty")
+        clean_project = (t3_project or "").strip() or None
+        folder_id = uuid.uuid4().hex[:12]
+        now = _now()
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT INTO folders (id, name, t3_project, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (folder_id, clean_name, clean_project, now, now))
+                self._conn.commit()
+            except sqlite3.IntegrityError as e:
+                raise ValueError(f"a folder named {clean_name!r} already exists") from e
+        return self.get_folder(folder_id)
+
+    def update_folder(self, id: str, **fields) -> dict | None:
+        clean: dict = {}
+        if "name" in fields:
+            name = (fields["name"] or "").strip()
+            if not name:
+                raise ValueError("folder name cannot be empty")
+            clean["name"] = name
+        if "t3_project" in fields:
+            clean["t3_project"] = (fields["t3_project"] or "").strip() or None
+        if not clean:
+            return self.get_folder(id)
+        sets = ", ".join(f"{k}=?" for k in clean)
+        with self._lock:
+            try:
+                cur = self._conn.execute(
+                    f"UPDATE folders SET {sets}, updated_at=? WHERE id=?",
+                    [*clean.values(), _now(), id])
+                self._conn.commit()
+            except sqlite3.IntegrityError as e:
+                raise ValueError(f"a folder named {clean.get('name')!r} already exists") from e
+            if cur.rowcount == 0:
+                return None
+        return self.get_folder(id)
+
+    def delete_folder(self, id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM folders WHERE id=?", (id,))
+            self._conn.commit()
+        return cur.rowcount > 0
 
     # --- rebuild from disk ---------------------------------------------------
 

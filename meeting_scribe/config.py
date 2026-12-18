@@ -241,6 +241,19 @@ class Config:
         return expand(self.get("google", "token_path",
                                default="~/.config/meeting-scribe/google_token.json"))
 
+    # --- t3code -------------------------------------------------------------
+    @property
+    def t3code_cli(self) -> str:
+        return (self.get("t3code", "cli", default="~/.t3/bin/t3") or "~/.t3/bin/t3").strip()
+
+    @property
+    def t3code_default_project(self) -> str:
+        return (self.get("t3code", "default_project", default="~/.t3/scratch") or "~/.t3/scratch").strip()
+
+    @property
+    def t3code_prompt(self) -> str:
+        return (self.get("t3code", "prompt", default="") or "").strip()
+
 
 def write_patch(patch: dict) -> Path:
     """Deep-merge `patch` into the user's config file on disk (not the example defaults)."""
