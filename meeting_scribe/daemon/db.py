@@ -46,6 +46,11 @@ CREATE TABLE IF NOT EXISTS meetings (
   warnings        TEXT,                  -- newline-joined capture warnings
   error           TEXT,
   folder_id       TEXT REFERENCES folders(id) ON DELETE SET NULL,
+  calendar_json   TEXT,                  -- matched calendar event metadata (JSON)
+  suggested_folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+  suggested_folder_reason TEXT,
+  suggested_folder_confidence REAL,
+  suggestion_dismissed INTEGER NOT NULL DEFAULT 0,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL
 );
@@ -104,6 +109,23 @@ class Database:
         if "folder_id" not in cols:
             self._conn.execute(
                 "ALTER TABLE meetings ADD COLUMN folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL")
+            self._conn.commit()
+        if "calendar_json" not in cols:
+            self._conn.execute("ALTER TABLE meetings ADD COLUMN calendar_json TEXT")
+            self._conn.commit()
+        if "suggested_folder_id" not in cols:
+            self._conn.execute(
+                "ALTER TABLE meetings ADD COLUMN suggested_folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL")
+            self._conn.commit()
+        if "suggested_folder_reason" not in cols:
+            self._conn.execute("ALTER TABLE meetings ADD COLUMN suggested_folder_reason TEXT")
+            self._conn.commit()
+        if "suggested_folder_confidence" not in cols:
+            self._conn.execute("ALTER TABLE meetings ADD COLUMN suggested_folder_confidence REAL")
+            self._conn.commit()
+        if "suggestion_dismissed" not in cols:
+            self._conn.execute(
+                "ALTER TABLE meetings ADD COLUMN suggestion_dismissed INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_meetings_folder ON meetings(folder_id)")
@@ -178,6 +200,16 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT * FROM meetings WHERE status IN ({marks})", statuses).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_filed_meetings(self, limit: int = 400) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, folder_id, title, slug, summary_md, calendar_json, started_at "
+                "FROM meetings WHERE folder_id IS NOT NULL "
+                "ORDER BY COALESCE(started_at, id) DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     # --- outputs -------------------------------------------------------------

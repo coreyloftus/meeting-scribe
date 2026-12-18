@@ -43,6 +43,8 @@ final class AppState: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var stopping = false
     @Published var sendingToT3MeetingID: String?
+    @Published var calendarAuthorized = CalendarHelper.shared.isAuthorized
+    @Published var scanningRecommendations = false
     @Published var liveTranscript: LiveTranscript?
     @Published var activeDetailTab: DetailTab = .summary
     @Published var activeSettingsTab: SettingsTab = .destinations
@@ -68,6 +70,8 @@ final class AppState: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var bootstrapped = false
     private var hasAutoSelectedInitial = false
+    private var attemptedRecommendIDs = Set<String>()
+    private var attemptedCalendarIDs = Set<String>()
 
     init() {
         // MenuBarExtra content views only appear when clicked, so kick the
@@ -188,12 +192,18 @@ final class AppState: ObservableObject {
             Task {
                 await refreshMeetings()
                 let mid = e.data["meeting_id"] as? String
+                let status = e.data["status"] as? String
+                if status == "done", let mid, mid != "*",
+                   let finished = meetings.first(where: { $0.id == mid }) {
+                    await syncCalendarAndRecommendIfNeeded(finished)
+                }
                 if mid == "*" || (mid != nil && mid == selectedMeetingID) {
                     await refreshDetail()
                 }
             }
         case "folders_changed":
             Task {
+                attemptedRecommendIDs.removeAll()
                 await refreshFolders()
                 await refreshMeetings()
                 await refreshDetail()
@@ -250,6 +260,9 @@ final class AppState: ObservableObject {
     func refreshDetail() async {
         guard let c = client, let id = selectedMeetingID else { detail = nil; return }
         detail = try? await c.meeting(id)
+        if let m = detail {
+            await syncCalendarAndRecommendIfNeeded(m)
+        }
     }
 
     func refreshLiveTranscript() async {
@@ -369,6 +382,122 @@ final class AppState: ObservableObject {
     func folder(for meeting: Meeting) -> MeetingFolder? {
         guard let fid = meeting.folderId else { return nil }
         return folders.first { $0.id == fid }
+    }
+
+    func suggestedFolder(for meeting: Meeting) -> MeetingFolder? {
+        guard meeting.folderId == nil, let fid = meeting.suggestedFolderId else { return nil }
+        return folders.first { $0.id == fid }
+    }
+
+    func connectCalendar() {
+        Task {
+            let granted = await CalendarHelper.shared.requestAccess()
+            calendarAuthorized = granted
+            if granted {
+                showToast("Calendar connected")
+                await scanUnfiledRecommendations()
+            } else {
+                showToast("Calendar permission not granted")
+            }
+        }
+    }
+
+    /// Attaches calendar context (if authorized) and fetches a folder suggestion for an unfiled meeting.
+    func syncCalendarAndRecommendIfNeeded(_ meeting: Meeting) async {
+        guard let c = client, !meeting.isProcessing, meeting.status != "recording" else { return }
+
+        // 1. Attach Apple Calendar event once if authorized and not yet saved.
+        if calendarAuthorized, meeting.calendar == nil, !attemptedCalendarIDs.contains(meeting.id) {
+            attemptedCalendarIDs.insert(meeting.id)
+            if let start = meetingDate(meeting),
+               let ev = CalendarHelper.shared.matchingEvent(startedAt: start, durationSec: meeting.durationSec) {
+                if let updated = try? await c.saveCalendarEvent(meeting.id, event: ev) {
+                    if selectedMeetingID == meeting.id { detail = updated }
+                    await refreshMeetings()
+                    return
+                }
+            }
+        }
+
+        // 2. Ask daemon for a folder suggestion if unfiled, not dismissed, and folders exist.
+        guard meeting.folderId == nil,
+              meeting.suggestedFolderId == nil,
+              meeting.suggestionDismissed != 1,
+              !folders.isEmpty,
+              !attemptedRecommendIDs.contains(meeting.id)
+        else { return }
+
+        attemptedRecommendIDs.insert(meeting.id)
+        if let updated = try? await c.recommendFolder(meeting.id, useLLM: true, force: false) {
+            if selectedMeetingID == meeting.id { detail = updated }
+            await refreshMeetings()
+        }
+    }
+
+    func recommendFolderNow(_ meeting: Meeting) {
+        Task {
+            guard let c = client else { return }
+            if calendarAuthorized, meeting.calendar == nil, let start = meetingDate(meeting),
+               let ev = CalendarHelper.shared.matchingEvent(startedAt: start, durationSec: meeting.durationSec) {
+                _ = try? await c.saveCalendarEvent(meeting.id, event: ev)
+            }
+            do {
+                let updated = try await c.recommendFolder(meeting.id, useLLM: true, force: true)
+                if selectedMeetingID == meeting.id { detail = updated }
+                await refreshMeetings()
+                if let f = suggestedFolder(for: updated) {
+                    showToast("Suggested: \(f.name)")
+                } else {
+                    showToast("No strong folder match found")
+                }
+            } catch {
+                lastError = "Suggest folder: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func dismissSuggestedFolder(_ meeting: Meeting) {
+        Task {
+            do {
+                try await client?.dismissSuggestion(meeting.id)
+                await refreshMeetings()
+                if selectedMeetingID == meeting.id {
+                    detail?.suggestedFolderId = nil
+                    detail?.suggestedFolderReason = nil
+                    detail?.suggestionDismissed = 1
+                }
+            } catch {
+                lastError = "Dismiss suggestion: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func scanUnfiledRecommendations() async {
+        guard let c = client, !scanningRecommendations else { return }
+        scanningRecommendations = true
+        defer { scanningRecommendations = false }
+        attemptedCalendarIDs.removeAll()
+        attemptedRecommendIDs.removeAll()
+
+        // First enrich filed meetings with calendar metadata so recurring attendees can be learned.
+        if calendarAuthorized {
+            for m in meetings.prefix(40) where m.calendar == nil {
+                if let start = meetingDate(m),
+                   let ev = CalendarHelper.shared.matchingEvent(startedAt: start, durationSec: m.durationSec) {
+                    _ = try? await c.saveCalendarEvent(m.id, event: ev)
+                }
+            }
+        }
+
+        // Then score unfiled meetings using fast deterministic signals (no LLM burst across dozens of rows).
+        if !folders.isEmpty {
+            for m in meetings.prefix(25) where m.folderId == nil && m.suggestionDismissed != 1 && !m.isProcessing {
+                _ = try? await c.recommendFolder(m.id, useLLM: false, force: false)
+            }
+        }
+
+        await refreshMeetings()
+        await refreshDetail()
     }
 
     func t3ProjectLabel(for meeting: Meeting) -> String {

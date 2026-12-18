@@ -52,6 +52,10 @@ cat > "$OUT/Contents/Info.plist" <<'PLIST'
          is a child of launchd, not of us, and carries its own grant.) -->
     <key>NSMicrophoneUsageDescription</key>
     <string>Meeting Scribe records your microphone to transcribe meetings.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Meeting Scribe reads calendar event titles and attendees to recommend folders for your meetings.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Meeting Scribe reads calendar event titles and attendees to recommend folders for your meetings.</string>
     <key>CFBundleIconFile</key>          <string>AppIcon</string>
     <key>NSHighResolutionCapable</key>   <true/>
 </dict>
