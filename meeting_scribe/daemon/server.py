@@ -421,6 +421,21 @@ class RecommendBody(BaseModel):
     force: bool = False
 
 
+class BulkPlanBody(BaseModel):
+    limit: int = 80
+
+
+class BulkApplyFolder(BaseModel):
+    existing_id: str | None = None
+    name: str
+    t3_project: str | None = None
+    meeting_ids: list[str] = []
+
+
+class BulkApplyBody(BaseModel):
+    folders: list[BulkApplyFolder] = []
+
+
 @api.get("/v1/status")
 def get_status():
     active = JOBS.active()
@@ -585,6 +600,80 @@ def delete_folder(folder_id: str):
     BUS.publish("folders_changed")
     BUS.publish("meeting_updated", meeting_id="*", status="folder_deleted")
     return {"ok": True}
+
+
+@api.get("/v1/t3code/projects")
+def list_t3code_projects():
+    return {"projects": t3code_mod.list_projects(cfg())}
+
+
+@api.post("/v1/folders/auto-categorize/plan")
+def post_bulk_categorize_plan(body: BulkPlanBody | None = None):
+    limit = max(1, min((body.limit if body else 80), 150))
+    c = cfg()
+    unfiled = [
+        m for m in DB.list_meetings(limit=limit, folder_id="__unfiled__")
+        if m.get("status") == "done" and (m.get("summary_md") or m.get("title"))
+    ]
+    existing_folders = DB.list_folders()
+    filed = DB.list_filed_meetings()
+    t3_projects = t3code_mod.list_projects(c)
+    plan = recommend_mod.plan_bulk_categorization(
+        c, unfiled, existing_folders, filed, t3_projects=t3_projects, max_meetings=limit
+    )
+    return {"plan": plan}
+
+
+@api.post("/v1/folders/auto-categorize/apply")
+def post_bulk_categorize_apply(body: BulkApplyBody):
+    existing_by_id = {f["id"]: f for f in DB.list_folders()}
+    existing_by_lower = {f["name"].strip().lower(): f for f in existing_by_id.values()}
+    created = 0
+    moved = 0
+
+    for item in body.folders:
+        clean_name = item.name.strip()
+        if not clean_name or not item.meeting_ids:
+            continue
+        folder = (
+            existing_by_id.get(item.existing_id) if item.existing_id else None
+        ) or existing_by_lower.get(clean_name.lower())
+        if folder is None:
+            try:
+                folder = DB.create_folder(clean_name, t3_project=item.t3_project)
+                created += 1
+            except ValueError:
+                # Race or duplicate name: resolve existing
+                folder = next(
+                    (f for f in DB.list_folders() if f["name"].strip().lower() == clean_name.lower()),
+                    None,
+                )
+                if folder is None:
+                    continue
+            existing_by_id[folder["id"]] = folder
+            existing_by_lower[folder["name"].strip().lower()] = folder
+        elif item.t3_project and not folder.get("t3_project"):
+            updated = DB.update_folder(folder["id"], t3_project=item.t3_project)
+            if updated:
+                folder = updated
+
+        for mid in item.meeting_ids:
+            m = DB.get_meeting(mid)
+            if m is None:
+                continue
+            DB.update_meeting(
+                mid,
+                folder_id=folder["id"],
+                suggested_folder_id=None,
+                suggested_folder_reason=None,
+                suggested_folder_confidence=None,
+                suggestion_dismissed=0,
+            )
+            moved += 1
+
+    BUS.publish("folders_changed")
+    BUS.publish("meeting_updated", meeting_id="*", status="bulk_categorized")
+    return {"ok": True, "created_folders": created, "moved_meetings": moved}
 
 
 @api.put("/v1/meetings/{meeting_id}/calendar")

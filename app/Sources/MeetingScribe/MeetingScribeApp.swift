@@ -21,7 +21,7 @@ struct MeetingScribeApp: App {
             MainWindow()
                 .environmentObject(state)
                 .onAppear { state.bootstrap() }
-                .frame(minWidth: 780, minHeight: 480)
+                .frame(minWidth: 840, minHeight: 480)
         }
         .defaultSize(width: 1020, height: 660)
         .commands { AppCommands(state: state) }

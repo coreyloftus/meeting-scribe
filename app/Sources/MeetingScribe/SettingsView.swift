@@ -312,6 +312,7 @@ private enum DestinationFocusItem: Hashable {
     case t3DefaultProjectChoose
     case t3DefaultProjectReset
     case t3CalendarAction
+    case t3AutoCategorize
     case t3NewFolder
     case t3FolderEdit(String)
     case t3FolderDelete(String)
@@ -383,6 +384,7 @@ private struct IntegrationsSettings: View {
             items.append(.autoSave(integ.key))
         }
 
+        items.append(.t3AutoCategorize)
         items.append(.t3NewFolder)
         if !isDefaultScratchProject(t3DefaultProject) {
             items.append(.t3DefaultProjectReset)
@@ -480,6 +482,7 @@ private struct IntegrationsSettings: View {
         .task {
             await state.refreshIntegrations()
             await state.refreshFolders()
+            await state.refreshT3Projects()
             await loadSavedFields()
         }
         .sheet(item: $t3FolderSheet) { mode in
@@ -488,6 +491,7 @@ private struct IntegrationsSettings: View {
                 FolderEditorSheet(
                     heading: "New Folder",
                     confirmLabel: "Create",
+                    t3Projects: state.t3Projects,
                     onCancel: { t3FolderSheet = nil },
                     onSave: { name, project in
                         t3FolderSheet = nil
@@ -498,6 +502,7 @@ private struct IntegrationsSettings: View {
                 FolderEditorSheet(
                     heading: "Edit Folder",
                     confirmLabel: "Save",
+                    t3Projects: state.t3Projects,
                     initialName: folder.name,
                     initialProject: folder.t3Project ?? "",
                     onCancel: { t3FolderSheet = nil },
@@ -693,7 +698,12 @@ private struct IntegrationsSettings: View {
                 state.connectCalendar()
             }
 
+        case .t3AutoCategorize:
+            state.showAutoCategorizeSheet = true
+            state.openMainWindow?()
+
         case .t3NewFolder:
+            Task { await state.refreshT3Projects() }
             t3FolderSheet = .create
 
         case .t3FolderEdit(let id):
@@ -823,7 +833,25 @@ private struct IntegrationsSettings: View {
                     statusBadge(available ? "CLI ready" : "CLI not found", ok: available)
                 }
                 Spacer()
+                Button {
+                    state.showAutoCategorizeSheet = true
+                    state.openMainWindow?()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Theme.vermilion)
+                        Text("Auto-Sort")
+                    }
+                }
+                .buttonStyle(EditorialSecondaryButtonStyle())
+                .disabled(state.unfiledDoneCount == 0)
+                .settingsCapsuleFocus(focusedItem == .t3AutoCategorize)
+                .id(DestinationFocusItem.t3AutoCategorize)
+                .help("Auto-categorize unfiled meetings into recommended folders")
+
                 Button("+ New Folder") {
+                    Task { await state.refreshT3Projects() }
                     t3FolderSheet = .create
                 }
                 .buttonStyle(EditorialSecondaryButtonStyle())
@@ -840,7 +868,7 @@ private struct IntegrationsSettings: View {
                         .foregroundStyle(Theme.ink)
                     Text(isDefaultScratchProject(t3DefaultProject)
                          ? "No project (Scratch) — used when a meeting has no folder mapping."
-                         : t3DefaultProject)
+                         : "\(state.t3ProjectDisplayName(for: t3DefaultProject)) · \(abbreviateHomePath(t3DefaultProject))")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.inkSecondary)
                         .lineLimit(1)
@@ -853,10 +881,48 @@ private struct IntegrationsSettings: View {
                         .settingsCapsuleFocus(focusedItem == .t3DefaultProjectReset)
                         .id(DestinationFocusItem.t3DefaultProjectReset)
                 }
-                Button("Choose…") { chooseT3DefaultProject() }
-                    .buttonStyle(EditorialSecondaryButtonStyle())
+                if !state.t3Projects.isEmpty {
+                    Menu {
+                        Button("No project (Scratch)") { resetT3DefaultProject() }
+                        Divider()
+                        ForEach(state.t3Projects.filter { !$0.isScratch }) { proj in
+                            Button {
+                                t3DefaultProject = proj.workspaceRoot
+                                save(["t3code": ["default_project": proj.workspaceRoot]])
+                            } label: {
+                                if t3DefaultProject == proj.workspaceRoot {
+                                    Label(proj.title, systemImage: "checkmark")
+                                } else {
+                                    Text(proj.title)
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("Choose Folder…") { chooseT3DefaultProject() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Choose")
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(Theme.elevated, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.hairlineStrong, lineWidth: 1))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
                     .settingsCapsuleFocus(focusedItem == .t3DefaultProjectChoose)
                     .id(DestinationFocusItem.t3DefaultProjectChoose)
+                } else {
+                    Button("Choose…") { chooseT3DefaultProject() }
+                        .buttonStyle(EditorialSecondaryButtonStyle())
+                        .settingsCapsuleFocus(focusedItem == .t3DefaultProjectChoose)
+                        .id(DestinationFocusItem.t3DefaultProjectChoose)
+                }
             }
 
             Divider().overlay(Theme.hairline)

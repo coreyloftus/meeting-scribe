@@ -86,6 +86,13 @@ struct MainWindow: View {
         .task {
             await state.refreshMeetings()
             await state.refreshFolders()
+            await state.refreshT3Projects()
+        }
+        .sheet(isPresented: $state.showAutoCategorizeSheet) {
+            AutoCategorizeSheet {
+                state.showAutoCategorizeSheet = false
+            }
+            .environmentObject(state)
         }
     }
 
@@ -415,6 +422,7 @@ struct MeetingListView: View {
                 FolderEditorSheet(
                     heading: "New Folder",
                     confirmLabel: "Create",
+                    t3Projects: state.t3Projects,
                     onCancel: { folderSheet = nil },
                     onSave: { name, project in
                         folderSheet = nil
@@ -425,6 +433,7 @@ struct MeetingListView: View {
                 FolderEditorSheet(
                     heading: "Edit Folder",
                     confirmLabel: "Save",
+                    t3Projects: state.t3Projects,
                     initialName: folder.name,
                     initialProject: folder.t3Project ?? "",
                     onCancel: { folderSheet = nil },
@@ -563,6 +572,7 @@ struct MeetingListView: View {
                         }
                     } else {
                         Button {
+                            Task { await state.refreshT3Projects() }
                             folderSheet = .create(assignToMeetingID: nil)
                         } label: {
                             HStack(spacing: 4) {
@@ -578,13 +588,39 @@ struct MeetingListView: View {
                             .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
+                        .fixedSize()
                         .help("Group meetings by project or topic and map each folder to a T3 Code project")
                     }
                 }
             }
 
+            if state.unfiledDoneCount > 0 {
+                Button {
+                    state.showAutoCategorizeSheet = true
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Theme.vermilion)
+                        if state.folders.isEmpty {
+                            Text("Auto-Sort")
+                        }
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.inkSecondary)
+                    .padding(.horizontal, state.folders.isEmpty ? 8.5 : 0)
+                    .frame(minWidth: 22, minHeight: 22)
+                    .background(Theme.elevatedMuted, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help("Auto-categorize unfiled meetings into recommended folders")
+            }
+
             if !state.folders.isEmpty {
                 Button {
+                    Task { await state.refreshT3Projects() }
                     folderSheet = .create(assignToMeetingID: nil)
                 } label: {
                     Image(systemName: "plus")
@@ -1202,6 +1238,7 @@ struct MeetingDetailView: View {
                 FolderEditorSheet(
                     heading: "New Folder",
                     confirmLabel: "Create & Move",
+                    t3Projects: state.t3Projects,
                     onCancel: { showNewFolderSheet = false },
                     onSave: { name, project in
                         showNewFolderSheet = false
@@ -1215,7 +1252,7 @@ struct MeetingDetailView: View {
     // MARK: Detail top bar
 
     private func detailTopBar(_ m: Meeting) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             HStack(spacing: 2) {
                 ForEach(DetailTab.allCases) { item in
                     let hasNotes = item == .notes && !(m.userNotes ?? "").isEmpty
@@ -1224,8 +1261,9 @@ struct MeetingDetailView: View {
                     Button {
                         withAnimation(.easeOut(duration: 0.14)) { state.activeDetailTab = item }
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Text(item.rawValue)
+                                .lineLimit(1)
                             if hasNotes {
                                 Circle().fill(Theme.vermilion).frame(width: 5, height: 5)
                             }
@@ -1234,44 +1272,50 @@ struct MeetingDetailView: View {
                                     .font(.system(size: 10, weight: .medium))
                                     .monospacedDigit()
                                     .foregroundStyle(Theme.inkTertiary)
+                                    .lineLimit(1)
                             }
                         }
                         .font(.system(size: 12, weight: selected ? .semibold : .medium))
                         .foregroundStyle(selected ? Theme.ink : Theme.inkSecondary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 9.5)
+                        .padding(.vertical, 4.5)
                         .background(
                             Capsule().fill(selected ? Theme.elevated : Color.clear)
                         )
                         .shadow(color: selected ? .black.opacity(0.08) : .clear, radius: 2, y: 1)
+                        .fixedSize()
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
                 }
             }
             .padding(3)
             .background(Theme.elevatedMuted, in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+            .fixedSize()
 
-            Spacer()
+            Spacer(minLength: 8)
 
             let sendingThis = state.sendingToT3MeetingID == m.id
             let targetProjectLabel = state.t3ProjectLabel(for: m)
             Button {
                 state.sendToT3Code(m)
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4.5) {
                     if sendingThis {
                         ProgressView().controlSize(.mini)
-                        Text("Sending…")
+                        Text("Sending…").lineLimit(1)
                     } else {
                         Image(systemName: "sparkles")
                             .font(.system(size: 11))
                             .foregroundStyle(Theme.vermilion)
-                        Text("Send to T3")
+                        Text("Send to T3").lineLimit(1)
                     }
                 }
+                .fixedSize()
             }
             .buttonStyle(EditorialSecondaryButtonStyle())
+            .fixedSize()
             .disabled(!m.canSendToT3 || state.sendingToT3MeetingID != nil)
             .help("Send transcript & action items to a new T3 Code thread (\(targetProjectLabel)) (⌘⇧T)")
 
@@ -1281,10 +1325,12 @@ struct MeetingDetailView: View {
                 HStack(spacing: 4) {
                     Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 11))
-                    Text(copiedFeedback ? "Copied" : "Copy")
+                    Text(copiedFeedback ? "Copied" : "Copy").lineLimit(1)
                 }
+                .fixedSize()
             }
             .buttonStyle(EditorialSecondaryButtonStyle())
+            .fixedSize()
             .disabled(state.activeTabCopyPayload() == nil)
             .help("Copy active tab (⌘⇧C or C)")
 
@@ -1294,14 +1340,13 @@ struct MeetingDetailView: View {
                 }
                 .disabled(!m.canSendToT3 || state.sendingToT3MeetingID != nil)
                 Menu("Send to T3 Code (Other Project)") {
-                    ForEach(state.folders.filter { !($0.t3Project ?? "").isEmpty }) { folder in
-                        if let proj = folder.t3Project {
-                            Button("\(folder.name) (\(shortProjectName(proj)))") {
-                                state.sendToT3Code(m, projectOverride: proj)
-                            }
+                    let liveProjects = state.t3Projects.filter { !$0.isScratch }
+                    ForEach(liveProjects) { proj in
+                        Button(proj.title) {
+                            state.sendToT3Code(m, projectOverride: proj.workspaceRoot)
                         }
                     }
-                    if state.folders.contains(where: { !($0.t3Project ?? "").isEmpty }) {
+                    if !liveProjects.isEmpty {
                         Divider()
                     }
                     Button("No project (Scratch)") {
@@ -1353,7 +1398,7 @@ struct MeetingDetailView: View {
             .menuIndicator(.hidden)
             .fixedSize()
         }
-        .padding(.horizontal, 24)
+        .padding(.horizontal, 20)
         .frame(height: 48)
         .background(Theme.canvas)
     }
@@ -1390,25 +1435,39 @@ struct MeetingDetailView: View {
                     }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if let d = meetingDate(m) {
                     Text(d.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().hour().minute()))
                         .foregroundStyle(Theme.inkSecondary)
+                        .lineLimit(1)
                 }
                 if let sec = m.durationSec {
                     Text("·").foregroundStyle(Theme.inkTertiary)
                     Text(durationText(sec))
                         .monospacedDigit()
                         .foregroundStyle(Theme.inkSecondary)
+                        .lineLimit(1)
                 }
-                if m.status != "done" {
-                    Text(statusText(m.status)).chip()
+                if let calTitle = m.calendar?.title, !calTitle.isEmpty {
+                    Text("·").foregroundStyle(Theme.inkTertiary)
+                    Text(calTitle)
+                        .foregroundStyle(Theme.inkTertiary)
+                        .lineLimit(1)
                 }
-                folderPicker(m)
-                SyncInlineStrip(meeting: m)
                 Spacer(minLength: 0)
             }
             .font(.system(size: 12.5))
+
+            FlowLayout(spacing: 6, rowSpacing: 6) {
+                if m.status != "done" {
+                    Text(statusText(m.status))
+                        .lineLimit(1)
+                        .chip()
+                        .fixedSize()
+                }
+                folderPicker(m)
+                SyncInlineStrip(meeting: m)
+            }
         }
         .padding(.bottom, 4)
     }
@@ -1436,6 +1495,7 @@ struct MeetingDetailView: View {
             }
             if !state.folders.isEmpty { Divider() }
             Button("New Folder…") {
+                Task { await state.refreshT3Projects() }
                 showNewFolderSheet = true
             }
         } label: {
@@ -1797,7 +1857,7 @@ struct SyncInlineStrip: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
+        Group {
             if let t3Row = latestRow(for: "t3code"), t3Row.status == "ok" {
                 t3CodeBadge(row: t3Row)
             }
@@ -1826,7 +1886,7 @@ struct SyncInlineStrip: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "plus").font(.system(size: 10, weight: .semibold))
-                        Text("Push")
+                        Text("Push").lineLimit(1)
                     }
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(Theme.inkSecondary)
@@ -1834,6 +1894,7 @@ struct SyncInlineStrip: View {
                     .padding(.vertical, 3.5)
                     .background(Theme.elevatedMuted, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+                    .fixedSize()
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -1851,7 +1912,7 @@ struct SyncInlineStrip: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "sparkles").font(.system(size: 9.5, weight: .semibold))
-                    Text("T3 Code")
+                    Text("T3 Code").lineLimit(1)
                     Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
                 }
                 .font(.system(size: 11.5, weight: .medium))
@@ -1859,19 +1920,22 @@ struct SyncInlineStrip: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3.5)
                 .background(Theme.sageSoft, in: Capsule())
+                .fixedSize()
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help("Open linked thread in T3 Code (\(row.detail ?? ""))")
         } else {
             HStack(spacing: 4) {
                 Image(systemName: "sparkles").font(.system(size: 9.5, weight: .semibold))
-                Text("T3 Code")
+                Text("T3 Code").lineLimit(1)
             }
             .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(Theme.sage)
             .padding(.horizontal, 9)
             .padding(.vertical, 3.5)
             .background(Theme.sageSoft, in: Capsule())
+            .fixedSize()
             .help("Sent to T3 Code")
         }
     }
@@ -1883,7 +1947,7 @@ struct SyncInlineStrip: View {
             Link(destination: url) {
                 HStack(spacing: 4) {
                     Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
-                    Text(shortName(integ))
+                    Text(shortName(integ)).lineLimit(1)
                     Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
                 }
                 .font(.system(size: 11.5, weight: .medium))
@@ -1891,18 +1955,21 @@ struct SyncInlineStrip: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3.5)
                 .background(Theme.sageSoft, in: Capsule())
+                .fixedSize()
             }
+            .fixedSize()
             .help("Open in \(integ.label)")
         } else if isOK {
             HStack(spacing: 4) {
                 Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
-                Text(shortName(integ))
+                Text(shortName(integ)).lineLimit(1)
             }
             .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(Theme.sage)
             .padding(.horizontal, 9)
             .padding(.vertical, 3.5)
             .background(Theme.sageSoft, in: Capsule())
+            .fixedSize()
             .help("Saved to \(integ.label)")
         } else {
             Button {
@@ -1910,15 +1977,17 @@ struct SyncInlineStrip: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.circle.fill").font(.system(size: 10))
-                    Text("Retry \(shortName(integ))")
+                    Text("Retry \(shortName(integ))").lineLimit(1)
                 }
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(Theme.amber)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3.5)
                 .background(Theme.amberSoft, in: Capsule())
+                .fixedSize()
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help(row.detail ?? "Push failed — click to retry")
         }
     }
@@ -2324,6 +2393,16 @@ struct CommandPaletteOverlay: View {
                 id: "cmd-finder", title: "Reveal Meeting in Finder", subtitle: rowTitle(m),
                 icon: "folder", shortcut: nil, category: "Meeting",
                 action: { state.revealInFinder(m) }
+            ))
+        }
+
+        if state.unfiledDoneCount > 0 {
+            list.append(PaletteEntry(
+                id: "cmd-auto-categorize",
+                title: "Auto-Categorize Unfiled Meetings…",
+                subtitle: "Group \(state.unfiledDoneCount) unfiled transcripts into recommended folders",
+                icon: "sparkles", shortcut: nil, category: "Folder",
+                action: { state.showAutoCategorizeSheet = true }
             ))
         }
 

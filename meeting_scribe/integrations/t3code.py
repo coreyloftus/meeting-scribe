@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
@@ -52,6 +53,60 @@ def resolve_cli(cfg: Config) -> str | None:
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
     return None
+
+
+def _t3_home() -> Path:
+    return Path(os.environ.get("T3CODE_HOME") or "~/.t3").expanduser()
+
+
+def list_projects(cfg: Config | None = None, home_dir: Path | None = None) -> list[dict]:
+    """Read active projects registered in local T3 Code (read-only SQLite)."""
+    base = home_dir or _t3_home()
+    userdata = base / "userdata"
+    candidates = [userdata / "statev2.sqlite", userdata / "state.sqlite"]
+    for db_path in candidates:
+        if not db_path.is_file():
+            continue
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            conn.row_factory = sqlite3.Row
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projection_projects'"
+            ).fetchone()
+            if not has_table:
+                continue
+            rows = conn.execute(
+                """
+                SELECT project_id, title, workspace_root, pinned_at
+                FROM projection_projects
+                WHERE deleted_at IS NULL AND archived_at IS NULL
+                """
+            ).fetchall()
+            projects: list[dict] = []
+            for r in rows:
+                root = (r["workspace_root"] or "").strip()
+                title = (r["title"] or "").strip() or Path(root).name
+                is_scratch = root.endswith("/.t3/scratch") or title.lower() == "no project"
+                projects.append({
+                    "id": r["project_id"],
+                    "title": title,
+                    "workspace_root": root,
+                    "pinned": bool(r["pinned_at"]),
+                    "is_scratch": is_scratch,
+                })
+            # Pinned first, then regular projects alphabetically, then "No project" (Scratch) last.
+            projects.sort(key=lambda p: (p["is_scratch"], not p["pinned"], p["title"].lower()))
+            return projects
+        except (sqlite3.Error, OSError):
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+    return []
 
 
 def status(cfg: Config) -> dict:
