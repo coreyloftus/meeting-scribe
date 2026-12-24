@@ -1512,6 +1512,7 @@ private struct IntegrationsSettings: View {
     private var googleCard: some View {
         let google = state.integrations?.google
         let connected = google?.connected == true
+        let expired = google?.needsReconnect == true
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
@@ -1520,11 +1521,11 @@ private struct IntegrationsSettings: View {
                     Text("Google Docs & Drive")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(Theme.ink)
-                    statusBadge(connected ? "Connected" : "Not connected", ok: connected)
+                    statusBadge(connected ? "Connected" : expired ? "Sign-in expired" : "Not connected", ok: connected)
                 }
                 Spacer()
                 if !connected {
-                    Button(connecting ? "Waiting for browser…" : "Connect Google") {
+                    Button(connecting ? "Waiting for browser…" : expired ? "Reconnect Google" : "Connect Google") {
                         connectGoogle()
                     }
                     .buttonStyle(EditorialPrimaryButtonStyle())
@@ -1545,6 +1546,12 @@ private struct IntegrationsSettings: View {
                     .id(DestinationFocusItem.googlePrimaryAction)
                     .help("Open Meeting Scribe folder in Google Drive")
                 }
+            }
+
+            if expired {
+                Text("Uploads are paused. Reconnect and Meeting Scribe will retry the ones that failed.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.inkSecondary)
             }
 
             if !connected && google?.clientConfigured == false {

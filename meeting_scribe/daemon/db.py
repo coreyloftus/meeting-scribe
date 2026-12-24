@@ -230,6 +230,17 @@ class Database:
                 (meeting_id,)).fetchall()
         return [dict(r) for r in rows]
 
+    def failed_outputs(self, target: str) -> list[dict]:
+        """Summarized meetings whose latest push to `target` failed, oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT o.meeting_id, o.detail FROM outputs o JOIN meetings m ON m.id = o.meeting_id "
+                "WHERE o.target = ? AND o.status != 'ok' AND m.summary_md IS NOT NULL AND m.summary_md != '' "
+                "AND o.id = (SELECT MAX(x.id) FROM outputs x "
+                "            WHERE x.meeting_id = o.meeting_id AND x.target = o.target) "
+                "ORDER BY o.id", (target,)).fetchall()
+        return [dict(r) for r in rows]
+
     # --- folders -------------------------------------------------------------
 
     def list_folders(self) -> list[dict]:

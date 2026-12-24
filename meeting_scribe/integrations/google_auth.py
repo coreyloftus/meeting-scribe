@@ -26,6 +26,10 @@ SCOPES = [
 DOC_MIME = "application/vnd.google-apps.document"
 
 
+# Every sign-in failure names this command; is_auth_failure() looks for it in saved upload errors.
+RECONNECT_CMD = "scribe google connect"
+
+
 class GoogleAuthError(Exception):
     pass
 
@@ -56,29 +60,65 @@ def _client_config(cfg: Config) -> dict:
 
 
 def _save_token(cfg: Config, creds) -> None:
+    _write_token(cfg, creds.to_json())
+
+
+def _write_token(cfg: Config, text: str) -> None:
     path = cfg.google_token_path
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(creds.to_json())
+    path.write_text(text)
     os.chmod(path, 0o600)
+
+
+def _token_data(cfg: Config) -> dict:
+    try:
+        data = json.loads(cfg.google_token_path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def needs_reconnect(cfg: Config) -> bool:
+    """True once Google has rejected the saved sign-in. Connecting again replaces the file and clears it."""
+    return bool(_token_data(cfg).get("needs_reconnect"))
+
+
+def is_auth_failure(detail: str | None) -> bool:
+    """Did this saved upload error come from the sign-in, with nothing uploaded?"""
+    detail = detail or ""
+    return RECONNECT_CMD in detail and (
+        not detail.startswith("Uploaded ") or detail.startswith("Uploaded 0 "))
+
+
+def _refresh(cfg: Config, creds) -> None:
+    _, Request, _, _ = _imports()
+    try:
+        creds.refresh(Request())
+    except Exception as e:
+        if "invalid_grant" in str(e):
+            data = _token_data(cfg)
+            # A new sign-in may have replaced the file while this refresh ran.
+            if data.get("refresh_token") == creds.refresh_token:
+                _write_token(cfg, json.dumps({**data, "needs_reconnect": True}))
+            raise GoogleAuthError(f"Google sign-in expired. Reconnect with: {RECONNECT_CMD}") from e
+        raise GoogleAuthError(f"Google token refresh failed ({e}). Try again, or run: {RECONNECT_CMD}") from e
+    _save_token(cfg, creds)
 
 
 def load_credentials(cfg: Config):
     """Cached credentials, refreshed if stale. None if never connected."""
-    Credentials, Request, _, _ = _imports()
+    Credentials, _, _, _ = _imports()
     path = cfg.google_token_path
     if not path.is_file():
         return None
+    if needs_reconnect(cfg):
+        raise GoogleAuthError(f"Google sign-in expired. Reconnect with: {RECONNECT_CMD}")
     try:
         creds = Credentials.from_authorized_user_file(str(path), SCOPES)
     except (ValueError, json.JSONDecodeError):
         return None
     if creds.expired and creds.refresh_token:
-        try:
-            creds.refresh(Request())
-            _save_token(cfg, creds)
-        except Exception as e:
-            raise GoogleAuthError(
-                f"Google token refresh failed ({e}). Reconnect with: scribe google connect")
+        _refresh(cfg, creds)
     return creds
 
 
@@ -113,7 +153,7 @@ def session(cfg: Config, max_refresh_attempts: int = 2):
 
 def is_connected(cfg: Config) -> bool:
     try:
-        return cfg.google_token_path.is_file()
+        return cfg.google_token_path.is_file() and not needs_reconnect(cfg)
     except Exception:
         return False
 
@@ -188,9 +228,7 @@ def upload_recording(cfg: Config, path, name: str, folder_id: str | None) -> str
             r = s.put(location, data=stream, headers={'Content-Type': 'audio/flac'}, timeout=600)
         if r.status_code != 401 or attempt:
             break
-        _, Request, _, _ = _imports()
-        s.credentials.refresh(Request())
-        _save_token(cfg, s.credentials)
+        _refresh(cfg, s.credentials)
     r.raise_for_status()
     data = r.json()
     return data.get('webViewLink') or f"https://drive.google.com/file/d/{data['id']}"

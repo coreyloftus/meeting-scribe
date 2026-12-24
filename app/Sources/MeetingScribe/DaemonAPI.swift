@@ -175,6 +175,7 @@ struct IntegrationInfo: Codable, Equatable, Identifiable {
 struct IntegrationsResponse: Codable, Equatable {
     struct GoogleInfo: Codable, Equatable {
         var connected: Bool
+        var needsReconnect: Bool?
         var clientConfigured: Bool
         var connecting: Bool?
         var error: String?

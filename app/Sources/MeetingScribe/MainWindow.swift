@@ -344,6 +344,9 @@ struct MeetingListView: View {
                 if !state.daemonUp {
                     daemonBanner
                 }
+                if state.googleNeedsReconnect {
+                    googleBanner
+                }
             }
             .padding(.horizontal, 12)
             .padding(.top, 10)
@@ -802,6 +805,27 @@ struct MeetingListView: View {
                 .foregroundStyle(Theme.ink)
             Spacer()
             Button("Start") { state.startDaemon() }
+                .buttonStyle(EditorialSecondaryButtonStyle())
+        }
+        .padding(9)
+        .background(Theme.amberSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Theme.amber.opacity(0.25), lineWidth: 1)
+        )
+    }
+
+    private var googleBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.amber)
+            Text("Google sign-in expired. Uploads paused.")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button("Reconnect") { state.reconnectGoogle() }
                 .buttonStyle(EditorialSecondaryButtonStyle())
         }
         .padding(9)
