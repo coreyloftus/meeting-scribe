@@ -1257,6 +1257,8 @@ def serve(host: str = state.DEFAULT_HOST, port: int | None = None) -> None:
         if os.path.isdir(_dir) and _dir not in _path.split(os.pathsep):
             _path = _dir + os.pathsep + _path
     os.environ["PATH"] = _path
+    # Recordings, transcripts and the index stay private to this user.
+    os.umask(0o077)
     state.trim_log()
     TOKEN = state.ensure_token()
     DB = Database(state.DB_FILE)

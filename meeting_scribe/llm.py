@@ -49,7 +49,8 @@ def _generate(cfg: Config, prompt: str, max_tokens: int) -> str:
 
 def _generate_cli(cfg: Config, prompt: str) -> str:
     exe = shutil.which(cfg.claude_cli) or cfg.claude_cli
-    cmd = [exe, "-p"]
+    # Transcripts and invites are untrusted: run with no tools, MCP servers, browser or user settings.
+    cmd = [exe, "-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-chrome"]
     if cfg.model:
         cmd += ["--model", cfg.model]
     try:

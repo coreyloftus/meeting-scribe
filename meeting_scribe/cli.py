@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import shutil
 import sys
 import time
@@ -492,6 +493,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Recordings, transcripts and config stay private to this user.
+    os.umask(0o077)
     args = build_parser().parse_args(argv)
     return args.func(args)
 
