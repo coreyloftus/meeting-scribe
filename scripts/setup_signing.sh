@@ -78,10 +78,10 @@ if [[ ! -f "$KC_PATH" ]]; then
 fi
 security unlock-keychain -p "$KC_PASS" "$KC_NAME"
 
-# -T /usr/bin/codesign + set-key-partition-list: let codesign — and only
-# codesign — use the key without popping a GUI "allow access" dialog on every
-# build. Deliberately NOT `-A`, which would hand the key to every process on
-# the machine, letting anything sign code that inherits this app's TCC grants.
+# -T /usr/bin/codesign + set-key-partition-list: let codesign use the key
+# without a GUI "allow access" dialog on every build. This is not a boundary
+# against your own account: anything running as you can call codesign, and so
+# sign code that matches this app's TCC grants. Other accounts can't read the key.
 security import "$STORE/ms-signing.p12" -k "$KC_NAME" -P "$KC_PASS" \
     -T /usr/bin/codesign
 security set-key-partition-list -S apple-tool:,apple:,codesign: \

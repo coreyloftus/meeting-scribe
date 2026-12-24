@@ -1,5 +1,5 @@
 // Shared config and checks for the Notion OAuth broker. Stateless: nothing is stored.
-import type { VercelResponse } from "@vercel/node";
+import type { VercelResponse } from "./vercel.js";
 
 export const NOTION_AUTHORIZE_URL = "https://api.notion.com/v1/oauth/authorize";
 export const NOTION_TOKEN_URL = "https://api.notion.com/v1/oauth/token";

@@ -72,7 +72,7 @@ git clone <this repo> meeting-scribe && cd meeting-scribe
 bash scripts/build_helper.sh
 
 # 2. Install the CLI (creates the `scribe` command)
-pip install -e .          # or: pipx install .
+pip install -e . -c constraints.txt   # or: pipx install .
 
 # 3. Create your config and add your keys
 scribe config --init      # writes ~/.config/meeting-scribe/config.json
@@ -139,7 +139,7 @@ See `docs/desktop-app-spec.md` for the full design.
 
 ```bash
 # install python deps for the daemon (+ Google outputs)
-.venv/bin/pip install -e ".[daemon,google]"
+.venv/bin/pip install -e ".[daemon,google]" -c constraints.txt
 
 # build & run the app (starts the daemon itself if needed)
 bash scripts/build_app.sh --install

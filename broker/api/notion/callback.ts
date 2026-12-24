@@ -1,5 +1,5 @@
 // GET ?code=&state= (or ?error=) from Notion → 302 to the daemon on this machine's loopback.
-import type { VercelRequest, VercelResponse } from "@vercel/node";
+import type { VercelRequest, VercelResponse } from "../../lib/vercel.js";
 import { firstParam, parseState, sendError } from "../../lib/notion.js";
 
 export default function handler(req: VercelRequest, res: VercelResponse): void {

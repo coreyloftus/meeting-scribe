@@ -1,5 +1,5 @@
 // POST {code} or {refresh_token} → Notion's token endpoint with the client secret. Response passed through.
-import type { VercelRequest, VercelResponse } from "@vercel/node";
+import type { VercelRequest, VercelResponse } from "../../lib/vercel.js";
 import { NOTION_TOKEN_URL, brokerEnv, sendError } from "../../lib/notion.js";
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
