@@ -1,5 +1,5 @@
 // GET ?state=<port>.<nonce> → 302 to Notion's consent page.
-import type { VercelRequest, VercelResponse } from "@vercel/node";
+import type { VercelRequest, VercelResponse } from "../../lib/vercel.js";
 import { NOTION_AUTHORIZE_URL, brokerEnv, firstParam, parseState, sendError } from "../../lib/notion.js";
 
 export default function handler(req: VercelRequest, res: VercelResponse): void {
