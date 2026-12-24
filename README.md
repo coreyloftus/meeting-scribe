@@ -368,3 +368,9 @@ config.example.json        Template config
 Audio is transcribed entirely on your machine. Only the resulting **text**
 transcript is sent to the Anthropic API (for the summary) and, if enabled, to
 Notion. Nothing is uploaded unless you configure an output that does so.
+
+If you connect Google and turn on the Google Drive output, Meeting Scribe saves the
+items you choose (summary, transcript, audio recording) to your own Google Drive.
+The Google Docs output saves the notes as a document there. Meeting Scribe can only
+access Drive files it created or that you opened with it, and it reads your email
+address to show which account is connected. The sign-in token is stored on your Mac.
