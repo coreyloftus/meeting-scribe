@@ -353,7 +353,8 @@ def cmd_doctor(args) -> int:
               f"{_ok(db)} notion database_id")
     if "gdrive" in outs or "gdocs" in outs:
         gc = bool(cfg.google_client_id and cfg.google_client_secret)
-        connected = cfg.google_token_path.is_file()
+        from .integrations import google_auth
+        connected = google_auth.is_connected(cfg)
         print(f"    {_ok(gc)} google oauth client   {_ok(connected)} google connected "
               f"{'' if connected else '(scribe google connect)'}")
 
@@ -380,6 +381,11 @@ def cmd_google(args) -> int:
             return 1
         print(f"✓ Google connected: {info.get('email') or 'ok'}")
         print(f"  token: {cfg.google_token_path}")
+        try:
+            queued = DaemonClient().request("POST", "/v1/integrations/google/retry-uploads")["queued"]
+            print(f"  retrying {queued} failed upload(s)")
+        except DaemonError as e:
+            print(f"  failed uploads not retried ({e}); retry them from the app")
         return 0
     if args.google_command == "disconnect":
         cfg.google_token_path.unlink(missing_ok=True)

@@ -30,6 +30,7 @@ from .. import process as process_mod
 from .. import recommend as recommend_mod
 from .. import recorder
 from ..integrations import calendars as calendars_mod
+from ..integrations import google_auth
 from ..integrations import t3code as t3code_mod
 from ..outputs import Note, REGISTRY, write_one
 from ..recorder import HELPER_BIN
@@ -49,6 +50,7 @@ RECORDING_LOCK = threading.Lock()
 GOOGLE_CONNECT = {"running": False, "error": None}
 GOOGLE_CAL_CONNECT = {"running": False, "error": None}
 MICROSOFT_CAL_CONNECT = {"running": False, "error": None}
+GOOGLE_TARGETS = ("gdrive", "gdocs")
 # Trailing transcript of the current recording; None when not recording.
 LIVE: live_mod.LiveTranscript | None = None
 
@@ -267,6 +269,7 @@ def _handle_process(job: Job) -> None:
         DB.add_output(job.meeting_id, r.target, r.ok, r.url, r.detail)
         BUS.publish("output_pushed", meeting_id=job.meeting_id, target=r.target,
                     ok=r.ok, url=r.url, detail=r.detail)
+        _announce_google_expired(r.target, r.ok)
     try:
         _enrich_meeting_calendar(job.meeting_id)
     except Exception as e:
@@ -282,6 +285,28 @@ def _handle_process(job: Job) -> None:
         JOBS.submit("push", job.meeting_id, {"target": "gdrive"})
 
 
+def _announce_google_expired(target: str, ok: bool) -> None:
+    """Tell the app to show its reconnect prompt when an upload hits an expired sign-in."""
+    if not ok and target in GOOGLE_TARGETS and google_auth.needs_reconnect(cfg()):
+        BUS.publish("integrations_changed")
+
+
+def _retry_google_uploads() -> int:
+    """Queue every upload that failed only because of the Google sign-in. Returns how many."""
+    busy = {(j.meeting_id, j.options.get("target")) for j in [JOBS.active(), *JOBS.queued()] if j}
+    count = 0
+    for target in GOOGLE_TARGETS:
+        if target not in cfg().enabled_outputs():
+            continue
+        for row in DB.failed_outputs(target):
+            if google_auth.is_auth_failure(row["detail"]) and (row["meeting_id"], target) not in busy:
+                JOBS.submit("push", row["meeting_id"], {"target": target})
+                count += 1
+    if count:
+        print(f"[scribed] retrying {count} upload(s) after Google sign-in", flush=True)
+    return count
+
+
 def _handle_push(job: Job) -> None:
     m = DB.get_meeting(job.meeting_id)
     if m is None:
@@ -293,6 +318,7 @@ def _handle_push(job: Job) -> None:
     BUS.publish("output_pushed", meeting_id=job.meeting_id, target=r.target,
                 ok=r.ok, url=r.url, detail=r.detail)
     BUS.publish("meeting_updated", meeting_id=job.meeting_id, status=m["status"])
+    _announce_google_expired(r.target, r.ok)
     if not r.ok:
         raise RuntimeError(f"push to {target} failed: {r.detail}")
 
@@ -1053,9 +1079,9 @@ def get_integrations():
             "enabled": key in enabled,
             "configured": spec.is_configured(c),
         })
-    google_connected = c.google_token_path.is_file()
     return {"outputs": items,
-            "google": {"connected": google_connected,
+            "google": {"connected": google_auth.is_connected(c),
+                       "needs_reconnect": google_auth.needs_reconnect(c),
                        "client_configured": bool(c.google_client_id and c.google_client_secret),
                        "connecting": GOOGLE_CONNECT["running"],
                        "error": GOOGLE_CONNECT["error"]},
@@ -1073,7 +1099,6 @@ def google_connect():
         raise HTTPException(status_code=409,
                             detail="This installation has no Google OAuth client. Install a release "
                                    "with a shared client or add a desktop client under Advanced in Settings.")
-    from ..integrations import google_auth
     if GOOGLE_CONNECT["running"]:
         return {"ok": True, "pending": True}
     GOOGLE_CONNECT.update(running=True, error=None)
@@ -1081,6 +1106,7 @@ def google_connect():
     def run() -> None:
         try:
             google_auth.connect_interactive(c)
+            _retry_google_uploads()
         except Exception as e:
             GOOGLE_CONNECT["error"] = str(e)
         finally:
@@ -1091,12 +1117,19 @@ def google_connect():
     return {"ok": True, "pending": True}
 
 
+@api.post("/v1/integrations/google/retry-uploads")
+def google_retry_uploads():
+    if not google_auth.is_connected(cfg()):
+        raise HTTPException(status_code=409, detail="Google is not connected")
+    BUS.publish("integrations_changed")
+    return {"queued": _retry_google_uploads()}
+
+
 _DRIVE_FOLDER_LOCK = threading.Lock()
 
 
 @api.post("/v1/integrations/google/folder")
 def google_folder():
-    from ..integrations import google_auth
     with _DRIVE_FOLDER_LOCK:
         try:
             folder_id = google_auth.meeting_folder(cfg())

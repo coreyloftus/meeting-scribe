@@ -594,6 +594,21 @@ final class AppState: ObservableObject {
         }
     }
 
+    var googleNeedsReconnect: Bool {
+        daemonUp && integrations?.google.needsReconnect == true
+    }
+
+    func reconnectGoogle() {
+        Task {
+            do {
+                try await client?.connectGoogle()
+                showToast("Finish signing in to Google in your browser")
+            } catch {
+                lastError = "Reconnect Google: \(error.localizedDescription)"
+            }
+        }
+    }
+
     func openT3CodeURL(_ urlString: String) {
         guard let url = t3AppURL(from: urlString) ?? URL(string: urlString) else { return }
         NSWorkspace.shared.open(url)

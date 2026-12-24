@@ -14,6 +14,9 @@ struct MenuBarContent: View {
             } else {
                 Text("Daemon not running")
             }
+            if state.googleNeedsReconnect {
+                Button("⚠ Google sign-in expired. Reconnect…") { state.reconnectGoogle() }
+            }
 
             Divider()
 
